@@ -1,4 +1,5 @@
 @echo off
+rem Remove the installed helper and its launch shortcuts.
 setlocal
 set "VRAMWATCH_UNINSTALL_CMD=%~f0"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$ErrorActionPreference='Stop'; $source=[IO.File]::ReadAllText($env:VRAMWATCH_UNINSTALL_CMD); $body=($source -split '\r?\n# POWERSHELL BODY\r?\n',2)[1]; & ([scriptblock]::Create($body))"
