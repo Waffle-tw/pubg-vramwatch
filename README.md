@@ -1,5 +1,7 @@
 # 顯存監控重啟助手｜PUBG VRAMWatch
 
+在 GitHub 專案首頁選 **Code → Download ZIP**，解壓縮後執行 `Install.cmd`。若只想觀察顯存，執行 `Observe.cmd` 即可。
+
 更新時先從系統匣退出舊助手。把新腳本和安裝器放在同一個資料夾，執行 `Install.cmd`，再使用新建立的桌面捷徑。新版安裝到 `%LOCALAPPDATA%\PUBG-VRAMWatch`，並沿用舊版重啟門檻設定。之前的桌面捷徑仍指向原檔，請改用新捷徑。若下載的腳本被 Windows 封鎖，確認來源後可在 PowerShell 執行 `Unblock-File .\PUBG-VRAMWatch.ps1`。
 
 用 `Observe.cmd` 可免安裝單獨開啟助手，並在 PowerShell 視窗顯示診斷事件。請自行從 Steam 開啟 PUBG。遊戲關閉後助手仍會保留圖表，直到你從系統匣退出。此啟動器預設開啟顯存趨勢視窗並在 Console 顯示逐場摘要。從系統匣正常退出時，會將本次全部採樣繪成 PNG，存到腳本旁的 Data。也可以在腳本資料夾執行以下指令建立觀察捷徑：
