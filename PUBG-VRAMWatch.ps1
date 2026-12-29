@@ -1,4 +1,5 @@
-﻿[CmdletBinding()]
+﻿# Monitor PUBG VRAM and coordinate post-match Steam restarts.
+[CmdletBinding()]
 param(
     [switch]$Install,
     [switch]$Uninstall,
