@@ -1,8 +1,8 @@
 # 顯存監控重啟助手｜PUBG VRAMWatch
 
-更新時先從系統匣退出舊助手。把新腳本和安裝器放在同一個資料夾，執行 `Install-PUBG-VRAMWatch.cmd`，再使用新建立的桌面捷徑。新版安裝到 `%LOCALAPPDATA%\PUBG-VRAMWatch`，並沿用舊版重啟門檻設定。之前的桌面捷徑仍指向原檔，請改用新捷徑。若下載的腳本被 Windows 封鎖，確認來源後可在 PowerShell 執行 `Unblock-File .\PUBG-VRAMWatch.ps1`。
+更新時先從系統匣退出舊助手。把新腳本和安裝器放在同一個資料夾，執行 `Install.cmd`，再使用新建立的桌面捷徑。新版安裝到 `%LOCALAPPDATA%\PUBG-VRAMWatch`，並沿用舊版重啟門檻設定。之前的桌面捷徑仍指向原檔，請改用新捷徑。若下載的腳本被 Windows 封鎖，確認來源後可在 PowerShell 執行 `Unblock-File .\PUBG-VRAMWatch.ps1`。
 
-用 `Launch-PUBG-VRAMWatch-Observe.cmd` 可免安裝單獨開啟助手，並在 PowerShell 視窗顯示診斷事件。請自行從 Steam 開啟 PUBG。遊戲關閉後助手仍會保留圖表，直到你從系統匣退出。此啟動器預設開啟顯存趨勢視窗、診斷日誌及逐場顯存摘要。離場取樣後，圖表與摘要使用同一筆資料，Console 也會顯示逐場摘要。可關閉圖表視窗，或從系統匣分別關閉兩種檔案記錄。也可以在腳本資料夾執行以下指令建立觀察捷徑：
+用 `Observe.cmd` 可免安裝單獨開啟助手，並在 PowerShell 視窗顯示診斷事件。請自行從 Steam 開啟 PUBG。遊戲關閉後助手仍會保留圖表，直到你從系統匣退出。此啟動器預設開啟顯存趨勢視窗並在 Console 顯示逐場摘要。從系統匣正常退出時，會將本次全部採樣繪成 PNG，存到腳本旁的 Data。也可以在腳本資料夾執行以下指令建立觀察捷徑：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\PUBG-VRAMWatch.ps1" -CreateShortcut -Observe
@@ -22,6 +22,17 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\PUBG-VRAMWatch.
 
 「設定重啟門檻」可以輸入 GiB、採用建議值、或停用自動重啟。新設定預設停用。先前儲存的百分比不會套用到新版；明確指定的舊命令列百分比仍可用，直至在系統匣儲存新設定。實際關閉前會確認同一場的離場訊號、兩筆間隔約五秒的離場讀值，以及 PUBG 和 Steam 狀態。正常關閉後，每 250 毫秒確認 Steam 是否已就緒，最多等 20 秒再結束本次重啟。Steam 回報 Running 與 Updating 都為 0 後，至少等 250 毫秒再複查。仍就緒才送出一次啟動請求，接著停止快速輪詢。若 Steam 回報正在更新，小助手會顯示更新狀態。一般監控看到 Steam 回報 PUBG 正在執行時標記重啟完成。確認進入新對局後才讀取顯存。
 
-「儲存逐場摘要」與「記錄診斷日誌」是兩個獨立開關，觀察模式 CMD 啟動時預設開啟，其他啟動方式預設關閉。摘要只記每場整理過的資料，沒有場內逐筆樣本。診斷日誌和 Console 共用同一筆 JSONL 診斷事件，包含時間、區塊、事件、info／error 等級，以及當下已經取得的判定資料。四個區塊以 info 記錄主要狀態切換和判定結果，並以 error 記錄讀值失敗、判定異常、操作失敗或逾時。例行取樣與 Steam 輪詢不逐次寫入診斷。關閉診斷時，系統匣仍會顯示最近的重啟結果。可從「診斷工具」開啟日誌資料夾，或用最近一次樣本標記卡頓。可攜觀察 CMD 將日誌、逐場顯存摘要和門檻設定存到腳本旁的 `Data`。搬移時請連同 `Data` 一起複製，並放在可寫入的目錄。安裝版日誌位於 `%LOCALAPPDATA%\PUBG-Telemetry\Guardian`。
+「記錄診斷日誌」會將助手狀態、顯存採樣、逐場摘要及錯誤寫入同一份純文字 .log。觀察 CMD 預設只在 Console 顯示這些事件。可攜版存於腳本旁的 Data，安裝版存於 %LOCALAPPDATA%\PUBG-Telemetry\Guardian。
 
 如需在命令列確認顯卡，可用 `-ListAdapters`。多張卡無法自動辨識時，可用 `-AdapterName` 指定型號，必要時用 `-AdapterInstance` 指定計數器實例。這兩個參數擇一使用。`-Check` 查看目前遊戲、Steam 和顯卡狀態，`-Trace` 唯讀追蹤狀態變化。
+
+
+## 觀察模式取樣
+
+觀察模式對局內約每 30 秒採樣一次，平台短錄約每 5 秒一次。圖表顯示場內與離場讀值，正常退出時匯出成 PNG。離場取樣讀不到時會重試一次，再將缺失欄位標記為未取得。其他模式在遊戲日誌提供進離場訊號時也會記錄。
+
+## 解除安裝
+
+雙擊 Uninstall.cmd 可移除目前的安裝版、指向它的捷徑，以及指向它的登入排程。若安裝版正在執行，會先停止助手。門檻、日誌及可攜版 Data 供日後使用時可繼續沿用。
+
+進出場狀態依遊戲日誌的進場與離場事件判定，模式名稱只供顯示與紀錄。

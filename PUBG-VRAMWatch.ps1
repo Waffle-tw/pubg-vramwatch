@@ -182,7 +182,7 @@ function Get-AdapterMemory {
     if ($null -eq $script:displayAdapters) {
         $script:displayAdapters = @(Get-DisplayAdapters | Where-Object { -not $_.IsSoftware -and $_.DedicatedBytes -gt 0 })
     }
-    $rows = @(Get-CimInstance -ClassName $adapterClass -Property Name,DedicatedUsage,SharedUsage,TotalCommitted -OperationTimeoutSec 3)
+    $rows = @(Get-CimInstance -ClassName $adapterClass -Property Name,DedicatedUsage,SharedUsage,TotalCommitted -OperationTimeoutSec 5)
     $candidates = @(
         foreach ($adapter in $script:displayAdapters) {
             if ($AdapterName -and $adapter.Name.IndexOf($AdapterName, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
@@ -257,6 +257,7 @@ function Get-MatchLogState {
             $Tail.Partial = ''
             $Tail.Phase = 'Waiting for match'
             $Tail.JoinedUtc = $null
+            $Tail.ModeAlias = $null
             return $Tail.Phase
         }
         if ($length -eq $Tail.Offset) { return $Tail.Phase }
@@ -271,19 +272,28 @@ function Get-MatchLogState {
             $Tail.Partial = ''
             $Tail.Phase = 'Waiting for match'
             $Tail.JoinedUtc = $null
+            $Tail.ModeAlias = $null
             return $Tail.Phase
         }
         for ($i = 0; $i -lt $lines.Length - 1; $i++) {
-            if ($lines[$i] -match '^\[([0-9.:\-]+)\]\[\s*\d+\]\[[0-9a-f]+\]UTslGameInstance::JoinToDedicatedServer\(\)\s+\[GameModeAliase=([A-Z_]+)\]') {
-                $Tail.JoinedUtc = [datetime]::ParseExact($Matches[1], 'yyyy.MM.dd-HH.mm.ss:fff',
-                    [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).ToUniversalTime()
-                if ($Matches[2] -eq 'BATTLEROYALE') { $Tail.Phase = 'In match' }
-                elseif ($Matches[2] -eq 'TRAINING') { $Tail.Phase = 'In training' }
-                else { $Tail.Phase = 'Other game mode' }
-            } elseif ($Tail.Phase -in @('In match', 'In training') -and
-                $lines[$i] -match '^\[[0-9.:\-]+\]\[\s*\d+\]\[[0-9a-f]+\]Command not recognized: Stat DumpHitches -stop\s*$') {
-                if ($Tail.Phase -eq 'In training') { $Tail.Phase = 'Training exit logged' }
-                else { $Tail.Phase = 'Match exit logged' }
+            if ($lines[$i] -match '^\[([0-9.:\-]+)\]\[\s*\d+\]\[[0-9a-f]+\]UTslGameInstance::JoinToDedicatedServer\(\)(?:\s+\[GameModeAliase=([^\]]*)\])?') {
+                $eventUtc = [datetime]::MinValue
+                if (-not [datetime]::TryParseExact($Matches[1], 'yyyy.MM.dd-HH.mm.ss:fff',
+                        [Globalization.CultureInfo]::InvariantCulture,
+                        [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal,
+                        [ref]$eventUtc)) { continue }
+                if ($null -ne $Tail.JoinedUtc -and $eventUtc -le $Tail.JoinedUtc) { continue }
+                $Tail.JoinedUtc = $eventUtc
+                $Tail.ModeAlias = $Matches[2]
+                $Tail.Phase = 'In game'
+            } elseif ($Tail.Phase -eq 'In game' -and
+                $lines[$i] -match '^\[([0-9.:\-]+)\]\[\s*\d+\]\[[0-9a-f]+\]Command not recognized: Stat DumpHitches -stop\s*$') {
+                $eventUtc = [datetime]::MinValue
+                if (-not [datetime]::TryParseExact($Matches[1], 'yyyy.MM.dd-HH.mm.ss:fff',
+                        [Globalization.CultureInfo]::InvariantCulture,
+                        [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal,
+                        [ref]$eventUtc)) { continue }
+                if ($eventUtc -ge $Tail.JoinedUtc) { $Tail.Phase = 'Exit logged' }
             }
         }
         return $Tail.Phase
@@ -296,9 +306,9 @@ function Clear-OldGuardianLogs {
     if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
 
     $cutoff = $NowUtc.AddDays(-14)
-    $logs = @(Get-ChildItem -LiteralPath $root.FullName -File -Filter 'Guardian-*.jsonl' |
+    $logs = @(Get-ChildItem -LiteralPath $root.FullName -File -Filter '*.log' |
         Where-Object {
-            $_.Name -match '^Guardian-(?:Observe|Session|Rounds)-\d{8}-\d{6}-\d{3}-\d+\.jsonl$' -and
+            $_.Name -match '^VRAM-\d{8}-\d{4}(?:-\d+)?\.log$' -and
             -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
         } | Sort-Object -Property LastWriteTimeUtc, Name -Descending)
     $kept = 0
@@ -318,20 +328,17 @@ function Complete-GameDiagnostic {
     $state.DiagnosticOpen = $false
 }
 
-function Enable-RoundSummaryLog {
-    New-Item -ItemType Directory -Path $observationRoot -Force | Out-Null
-    Clear-OldGuardianLogs -Directory $observationRoot -NowUtc ([datetime]::UtcNow)
-    $name = 'Guardian-Rounds-{0}-{1}.jsonl' -f [datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'), $PID
-    $state.StatsWriter = [IO.StreamWriter]::new((Join-Path $observationRoot $name), $false, [Text.UTF8Encoding]::new($false))
-    $state.StatsWriter.AutoFlush = $true
-    $state.StatsBytes = 0L
-}
-
 function Enable-DiagnosticLog {
     New-Item -ItemType Directory -Path $observationRoot -Force | Out-Null
     Clear-OldGuardianLogs -Directory $observationRoot -NowUtc ([datetime]::UtcNow)
-    $logName = 'Guardian-Session-{0}-{1}.jsonl' -f [datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'), $PID
-    $state.ObservationWriter = [IO.StreamWriter]::new((Join-Path $observationRoot $logName), $false, [Text.UTF8Encoding]::new($false))
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
+    $logPath = Join-Path $observationRoot "VRAM-$stamp.log"
+    $sequence = 2
+    while (Test-Path -LiteralPath $logPath) {
+        $logPath = Join-Path $observationRoot "VRAM-$stamp-$sequence.log"
+        $sequence++
+    }
+    $state.ObservationWriter = [IO.StreamWriter]::new($logPath, $false, [Text.UTF8Encoding]::new($false))
     $state.ObservationWriter.AutoFlush = $true
     $state.ObservationBytes = 0L
     $state.ObservationError = $null
@@ -359,19 +366,36 @@ function Write-Diagnostic {
         [string]$Block,
         [string]$Kind,
         [System.Collections.IDictionary]$Data,
-        [ValidateSet('info', 'error')][string]$Level = 'info'
+        [ValidateSet('info', 'warn', 'error')][string]$Level = 'info'
     )
     if (-not $Trace -and -not $ConsoleDiagnostics -and -not $state.ObservationWriter) { return }
-    $row = [ordered]@{
-        schema = 2
-        utc = [datetime]::UtcNow.ToString('o')
-        elapsed_ms = $clock.ElapsedMilliseconds
-        level = $Level
-        block = $Block
-        kind = $Kind
-        data = $Data
+    $labels = @{
+        assistant_started = '助手啟動'; start = '開始記錄'; end = '停止記錄'
+        session_start = '偵測到 PUBG 開啟'; game_window_gone = 'PUBG 視窗已關閉'
+        phase_changed = '助手判定遊戲狀態'; vram_sample = '顯存取樣'
+        game_log_read_failed = '無法讀取遊戲日誌，暫停本次離場判定'
+        exit_recheck_failed = '離場複查失敗，已取消重啟'
+        monitor_error = '監控流程發生例外'
+        diagnostic_start_failed = '無法開啟日誌'
+        platform_detected = '確認顯存平台'
+        restart_status = 'Steam 重啟狀態'
+        round_summary = '已記錄逐場顯存'; gpu_query_failed = '顯卡計數器讀取失敗'
+        restart_cancelled = '取消重啟'; would_restart = '已達重啟條件（觀察模式）'
     }
-    $line = ConvertTo-Json -InputObject $row -Depth 6 -Compress
+    $message = if ($labels.ContainsKey($Kind)) { $labels[$Kind] } else { $Kind.Replace('_',' ') }
+    if ($Data.message) { $message += '。' + ([string]$Data.message -replace '[\r\n]+',' ') }
+    $details = foreach ($key in ($Data.Keys | Sort-Object)) {
+        if ($key -eq 'message') { continue }
+        $value = $Data[$key]
+        if ($null -eq $value -or $value -is [System.Collections.IDictionary]) { continue }
+        if ($key -like '*_bytes') {
+            '{0}={1:F2} GiB' -f ($key -replace '_bytes$',''), ([double]$value / 1GB)
+        } else {
+            '{0}={1}' -f $key, ([string]$value -replace '[\r\n]+',' ')
+        }
+    }
+    $line = '[{0:yyyy-MM-dd HH:mm:ss zzz}] [{1}] [{2}] {3}' -f (Get-Date), $Level.ToUpperInvariant(), $Block, $message
+    if ($details) { $line += ' | ' + ($details -join '  ') }
     try { [Console]::WriteLine($line) } catch {}
     if (-not $state.ObservationWriter) { return }
     try {
@@ -457,14 +481,30 @@ function Read-RoundMemory {
         return $memory
     } catch {
         $state.LastMemorySample = $null
-        Write-Diagnostic 'vram' 'gpu_query_failed' @{ round = $Round.Number; message = $_.Exception.Message } -Level error
+        $timedOut = $_.FullyQualifiedErrorId -like 'HRESULT 0x40004,*'
+        $isExit = $null -ne $Round.ExitAt
+        $isEntry = $Round.Attempts -eq 1
+        if ($timedOut -and -not $isExit -and (-not $isEntry -or -not $Round.EntryReadRetried)) { return }
+        $stage = if ($isExit) { '離場採樣' } elseif ($isEntry) { '進場採樣' } else { '場內採樣' }
+        $action = if ($isExit -and -not $Round.ExitReadRetried -and $null -eq $state.ArmedAt) {
+            '稍後重試一次'
+        } elseif ($isExit) { '保留可用資料，取消本次重啟' }
+        elseif ($isEntry -and -not $Round.EntryReadRetried) { '稍後重試一次' }
+        elseif ($isEntry) { '進場顯存未取得，繼續場內監控' }
+        else { '略過這筆讀值並繼續觀察' }
+        $level = if ($timedOut -and -not $isExit) { 'warn' } else { 'error' }
+        Write-Diagnostic 'vram' 'gpu_query_failed' @{
+            message = '第 {0} 場{1}，{2}。處置：{3}' -f $Round.Number, $stage, $_.Exception.Message.Trim(), $action
+            error_id = $_.FullyQualifiedErrorId
+            line = $_.InvocationInfo.ScriptLineNumber
+        } -Level $level
         Set-Status 'PUBG | 無法確認顯卡讀值'
     }
 }
 
 function Test-LobbyPlateau {
-    param([string]$Mode, [string]$Adapter, [long]$Used)
-    $history = @($state.Trend | Where-Object { $_.Mode -eq $Mode -and $_.Adapter -eq $Adapter } | Select-Object -Last 3)
+    param([string]$Adapter, [long]$Used)
+    $history = @($state.Trend | Where-Object { $_.Adapter -eq $Adapter } | Select-Object -Last 3)
     if ($history.Count -lt 3) { return $false }
     $earlyGrowth = $history[1].Lobby - $history[0].Lobby
     $recentGrowth = $history[2].Lobby - $history[1].Lobby
@@ -472,7 +512,7 @@ function Test-LobbyPlateau {
 }
 
 function Get-PlatformSummary {
-    param($Samples, [int]$RoundNumber, [string]$Mode, [string]$Adapter)
+    param($Samples, [int]$RoundNumber, [string]$Adapter)
     $values = @($Samples | ForEach-Object { [long]$_.DedicatedUsage } | Sort-Object)
     $trimmed = $values[1..($values.Count - 2)]
     $low = $trimmed[0]
@@ -489,47 +529,39 @@ function Get-PlatformSummary {
         $sharedRise = $early -le $middle -and $middle -le $late -and ($late - $early) -ge 64MB
     }
     return @{
-        Round = $RoundNumber; Mode = $Mode; Adapter = $Adapter; Low = $low; High = $high
+        Round = $RoundNumber; Adapter = $Adapter; Low = $low; High = $high
         Average = ($trimmed | Measure-Object -Average).Average; SharedRise = $sharedRise
     }
 }
 
 function Save-RoundSummary {
     param([hashtable]$Round, $Memory)
-    $lobby = [long]$Memory.DedicatedUsage
-    $peak = if ($null -ne $Round.Entry) { $Round.Peak } else { $null }
+    if ($Round.SummarySaved) { return }
+    $Round.SummarySaved = $true
+    $lobby = if ($Memory) { [long]$Memory.DedicatedUsage } else { $null }
+    $peak = if ($null -ne $Round.FirstInGame) { $Round.Peak } else { $null }
     $point = [pscustomobject]@{
-        Round = $Round.Number; Mode = $Round.Mode; Adapter = $Memory.Name; Entry = $Round.Entry; Lobby = $lobby
-        SampledPeak = $peak; Utc = [datetime]::UtcNow.ToString('o')
+        Round = $Round.Number; Mode = $Round.Mode; Adapter = $Round.Adapter; Entry = $Round.Entry
+        Lobby = $lobby; SampledPeak = $peak; Utc = [datetime]::UtcNow.ToString('o')
     }
-    if (-not $state.Platform -or $Round.Number -le $state.Platform.Round + 1) {
-        $state.Trend.Add($point)
-        if ($state.Trend.Count -gt 120) { $state.Trend.RemoveAt(0) }
-        Update-VramTrend
-        if ($Observe -and $ObservationLogging) { Write-Diagnostic 'vram' 'round_summary' @{ round = $point.Round; mode = $point.Mode; adapter = $point.Adapter; entry_bytes = $point.Entry; lobby_bytes = $point.Lobby; sampled_peak_bytes = $point.SampledPeak } }
-        if ($state.StatsWriter) {
-            try {
-                $line = ConvertTo-Json -InputObject $point -Compress
-                $bytes = [Text.Encoding]::UTF8.GetByteCount($line + $state.StatsWriter.NewLine)
-                if ($state.StatsBytes + $bytes -gt 256KB) { throw 'Round summary file reached 256 KiB.' }
-                $state.StatsWriter.WriteLine($line)
-                $state.StatsBytes += $bytes
-            } catch {
-                $writer = $state.StatsWriter
-                $state.StatsWriter = $null
-                try { $writer.Dispose() } catch {}
-                Write-Diagnostic 'vram' 'round_summary_write_failed' @{ message = $_.Exception.Message } -Level error
-                Set-Status 'PUBG | 逐場摘要寫入已停止'
-            }
-        }
+    $state.Trend.Add($point)
+    if ($state.Trend.Count -gt 120) { $state.Trend.RemoveAt(0) }
+    $entryText = if ($null -ne $point.Entry) { '{0:F2} GiB' -f ($point.Entry / 1GB) } else { '未取得' }
+    if ($null -eq $point.Entry -and $null -ne $Round.FirstInGame) {
+        $entryText += '（首筆場內讀值 {0:F2} GiB）' -f ($Round.FirstInGame / 1GB)
     }
+    $exitText = if ($null -ne $lobby) { '{0:F2} GiB' -f ($lobby / 1GB) } else { '未取得' }
+    $peakText = if ($null -ne $peak) { '{0:F2} GiB' -f ($peak / 1GB) } else { '未取得' }
+    Write-Diagnostic 'vram' 'round_summary' @{
+        message = '第 {0} 場，進場 {1}，離場 {2}，採樣峰值 {3}' -f $Round.Number, $entryText, $exitText, $peakText
+        mode = $Round.Mode
+    }
+    Update-VramTrend
 }
-
 function Get-SuggestedThreshold {
     if (-not $state.Platform) { return }
     $confirmations = @($state.Trend | Where-Object {
-        $_.Round -ge $state.Platform.Round -and $_.Adapter -eq $state.Platform.Adapter -and
-        $_.Mode -eq $state.Platform.Mode -and
+        $null -ne $_.Lobby -and $_.Round -ge $state.Platform.Round -and $_.Adapter -eq $state.Platform.Adapter -and
         $_.Lobby -ge ($state.Platform.Low - 192MB) -and $_.Lobby -le ($state.Platform.High + 192MB)
     })
     if ($confirmations.Count -lt 2) { return }
@@ -555,8 +587,9 @@ function Set-RestartLimit {
 }
 
 function Show-VramTrend {
+    param([switch]$Hidden)
     if ($state.TrendWindow -and -not $state.TrendWindow.IsDisposed) {
-        $state.TrendWindow.Activate()
+        if (-not $Hidden) { $state.TrendWindow.Activate() }
         return
     }
     Add-Type -AssemblyName System.Windows.Forms.DataVisualization
@@ -581,13 +614,45 @@ function Show-VramTrend {
         $state.TrendWindow = $form
         $state.TrendChart = $chart
         Update-VramTrend
-        $form.Show()
+        if (-not $Hidden) { $form.Show() }
     } catch {
         $state.TrendWindow = $null
         $state.TrendChart = $null
         $form.Dispose()
         throw
     }
+}
+
+function Save-VramTrendImage {
+    if (-not $Observe -or $state.LiveSamples.Count -eq 0) { return }
+    try {
+        Show-VramTrend -Hidden
+        Update-VramTrend
+        [void][IO.Directory]::CreateDirectory($observationRoot)
+        $path = Join-Path $observationRoot ('Trend-{0:yyyyMMdd-HHmmssfff}-{1}.png' -f (Get-Date), $PID)
+        $chart = $state.TrendChart
+        $chart.Dock = 'None'
+        $chart.Size = [Drawing.Size]::new(1600, 850)
+        $chart.SaveImage($path, [Windows.Forms.DataVisualization.Charting.ChartImageFormat]::Png)
+        Write-Diagnostic 'vram' 'trend_saved' @{ message = '顯存圖表已儲存'; path = $path }
+    } catch {
+        Write-Diagnostic 'vram' 'trend_save_failed' @{ message = $_.Exception.Message } -Level error
+    }
+}
+
+function Add-LiveVramSample {
+    param($Round, $Memory, [string]$Phase)
+    if (-not $Observe) { return }
+    $state.SampleNumber++
+    $state.LiveSamples.Add([pscustomobject]@{
+        Number = $state.SampleNumber; Round = $Round.Number
+        Phase = $Phase; Used = $Memory.DedicatedUsage; Time = Get-Date
+    })
+    Write-Diagnostic 'vram' 'vram_sample' @{
+        round = $Round.Number; phase = $Phase
+        dedicated_bytes = $Memory.DedicatedUsage; shared_bytes = $Memory.SharedUsage
+    }
+    Update-VramTrend
 }
 
 function Update-VramTrend {
@@ -600,8 +665,19 @@ function Update-VramTrend {
         $chart.Titles.Clear()
         $area.AxisY.StripLines.Clear()
         $latest = if ($state.Trend.Count) { $state.Trend[$state.Trend.Count - 1] } else { $null }
+        if ($Observe) {
+            $area.AxisX.Title = '採樣序號'
+            foreach ($sample in $state.LiveSamples) {
+                $n = $series.Points.AddXY([double]$sample.Number, [double]($sample.Used / 1GB))
+                $series.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2}｜{3:F2} GiB' -f $sample.Time, $sample.Round, $sample.Phase, ($sample.Used / 1GB)
+            }
+            $title = if ($series.Points.Count) { '顯存即時趨勢｜對局與離場採樣' } else { '等待進場與首次顯存採樣' }
+            [void]$chart.Titles.Add($title)
+            return
+        }
         foreach ($point in $state.Trend) {
-            if ($point.Adapter -ne $latest.Adapter -or $point.Mode -ne $latest.Mode) { continue }
+            if ($null -eq $point.Lobby) { continue }
+            if ($point.Adapter -ne $latest.Adapter) { continue }
             $i = $series.Points.AddXY([double]$point.Round, [double]($point.Lobby / 1GB))
             $series.Points[$i].ToolTip = '第 {0} 場｜回大廳 {1:F2} GiB' -f $point.Round, ($point.Lobby / 1GB)
             if ($state.Platform -and $point.Round -eq $state.Platform.Round) {
@@ -609,16 +685,16 @@ function Update-VramTrend {
             }
         }
         $title = '每場離場後的專用顯存'
-        if ($latest.Mode -eq 'In training') { $title += '｜訓練場' }
+        if ($latest.Mode -eq 'TRAINING') { $title += '｜訓練場' }
         elseif ($latest) { $title += '｜正式對局' }
-        if ($state.Platform -and $state.Platform.Mode -eq $latest.Mode -and $state.Platform.Adapter -eq $latest.Adapter) {
+        if ($state.Platform -and $state.Platform.Adapter -eq $latest.Adapter) {
             $title += '｜第 {0} 場平台 {1:F2}–{2:F2} GiB，平均 {3:F2} GiB' -f $state.Platform.Round,
                 ($state.Platform.Low / 1GB), ($state.Platform.High / 1GB), ($state.Platform.Average / 1GB)
             if ($state.Platform.SharedRise) { $title += '｜共用量上升' }
         }
         if (-not $series.Points.Count) { $title = '等待第一場離場資料' }
         $suggested = Get-SuggestedThreshold
-        if ($null -ne $suggested -and $state.Platform.Mode -eq $latest.Mode -and $state.Platform.Adapter -eq $latest.Adapter) {
+        if ($null -ne $suggested -and $state.Platform.Adapter -eq $latest.Adapter) {
             $line = [Windows.Forms.DataVisualization.Charting.StripLine]::new()
             $line.IntervalOffset = $suggested
             $line.BorderDashStyle = 'Dash'
@@ -697,6 +773,9 @@ function Invoke-Monitor {
     }
     $game = Get-Game
     if (-not $game) {
+        if ($state.Round -and -not $state.Round.SummarySaved) {
+            Save-RoundSummary $state.Round $null
+        }
         $state.LastMemorySample = $null
         $state.ArmedAt = $null
         $state.LogTail.Clear()
@@ -762,40 +841,54 @@ function Invoke-Monitor {
     $key = '{0}/{1:o}/{2}' -f $game.Id, $match, $phase
     if ($state.MatchPhaseKey -ne $key) {
         $state.MatchPhaseKey = $key
-        Write-Diagnostic 'play_state' 'phase_changed' @{ game_pid = $game.Id; phase = $phase; joined_utc = $match }
+        $phaseMessage = switch ($phase) {
+            'In game' { '偵測到進場事件，開始記錄顯存' }
+            'Exit logged' { '偵測到離場訊號' }
+            default { '等待可辨識的進場訊號' }
+        }
+        Write-Diagnostic 'play_state' 'phase_changed' @{ message = $phaseMessage; game_pid = $game.Id; mode_alias = $state.LogTail.ModeAlias }
         Set-Status "PUBG | $phase"
     }
 
-    if ($phase -in @('In match', 'In training') -and $null -ne $match) {
+    if ($phase -eq 'In game' -and $null -ne $match) {
         if (-not $state.Round -or $state.Round.Match -ne $match) {
+            if ($state.Round -and -not $state.Round.SummarySaved) {
+                Save-RoundSummary $state.Round $null
+            }
             $state.MatchCount++
-            if ($state.Platform -and $state.Platform.Mode -ne $phase) { $state.Platform = $null }
             $state.ArmedAt = $null
             $state.Round = @{
-                Match = $match; Number = $state.MatchCount; Mode = $phase; Adapter = $null
-                NextAt = $nowMs; Attempts = 0; Budget = [Math]::Min(3, $state.MatchCount)
-                Entry = $null; Previous = $null; Peak = 0L; HadRise = $false
+                Match = $match; Number = $state.MatchCount; Mode = $state.LogTail.ModeAlias; Adapter = $null
+                NextAt = $nowMs + 3000; Attempts = 0; EntryReadRetried = $false; Budget = [Math]::Min(3, $state.MatchCount)
+                Entry = $null; FirstInGame = $null; Previous = $null; Peak = 0L; HadRise = $false
                 Probe = $null; ProbeStarted = $false; ExitAt = $null; Completed = $false
             }
         }
         $round = $state.Round
-        if ($nowMs -lt $round.NextAt -or (-not $round.Probe -and $round.Attempts -ge $round.Budget)) { return }
+        if ($nowMs -lt $round.NextAt -or (-not $Observe -and -not $round.Probe -and $round.Attempts -ge $round.Budget)) { return }
         $round.Attempts++
-        $round.NextAt = $nowMs + 120000
+        $round.NextAt = if ($Observe) { $nowMs + 30000 } else { $nowMs + 120000 }
         $memory = Read-RoundMemory $game.Id $round
         if (-not $memory) {
             $round.Probe = $null
+            if ($round.Attempts -eq 1 -and -not $round.EntryReadRetried) {
+                $round.EntryReadRetried = $true
+                $round.Attempts--
+                $round.NextAt = $clock.ElapsedMilliseconds + 3000
+            }
             return
         }
-        if ($null -eq $round.Entry) {
+        if ($round.Attempts -eq 1 -and -not $round.EntryReadRetried) {
             $round.Entry = [long]$memory.DedicatedUsage
         }
+        if ($null -eq $round.FirstInGame) { $round.FirstInGame = [long]$memory.DedicatedUsage }
+        Add-LiveVramSample $round $memory '對局中'
         $used = [long]$memory.DedicatedUsage
         $round.Peak = [Math]::Max([long]$round.Peak, $used)
         $change = if ($null -ne $round.Previous) { $used - $round.Previous } else { 0L }
         $withinPlateau = $null -ne $round.Previous -and [Math]::Abs($change) -le 96MB
         if (-not $state.Platform -and -not $round.ProbeStarted -and
-            (($round.HadRise -and $withinPlateau) -or (Test-LobbyPlateau $round.Mode $memory.Name $used))) {
+            (($round.HadRise -and $withinPlateau) -or (Test-LobbyPlateau $memory.Name $used))) {
             $round.ProbeStarted = $true
             $round.Probe = [Collections.Generic.List[object]]::new()
             Write-Diagnostic 'vram' 'platform_probe_started' @{ round = $round.Number; dedicated_bytes = $used }
@@ -805,7 +898,7 @@ function Invoke-Monitor {
         if ($round.ProbeStarted -and $null -ne $round.Probe) {
             $round.Probe.Add($memory)
             if ($round.Probe.Count -ge 12) {
-                $state.Platform = Get-PlatformSummary $round.Probe $round.Number $round.Mode $round.Adapter
+                $state.Platform = Get-PlatformSummary $round.Probe $round.Number $round.Adapter
                 if ($state.Platform) {
                     Write-Diagnostic 'vram' 'platform_detected' $state.Platform
                     Update-VramTrend
@@ -825,19 +918,12 @@ function Invoke-Monitor {
     }
 
     $round = $state.Round
-    if ($phase -notin @('Match exit logged', 'Training exit logged') -or
+    if ($phase -ne 'Exit logged' -or
         -not $round -or $round.Match -ne $match -or $round.Completed) {
         if ($null -ne $state.ArmedAt) {
             Write-Diagnostic 'close_gate' 'restart_cancelled' @{ reason = 'exit_state_changed'; phase = $phase }
         }
         $state.ArmedAt = $null
-        return
-    }
-    $phaseMatches = ($round.Mode -eq 'In match' -and $phase -eq 'Match exit logged') -or
-        ($round.Mode -eq 'In training' -and $phase -eq 'Training exit logged')
-    if (-not $phaseMatches) {
-        $round.Completed = $true
-        Write-Diagnostic 'close_gate' 'restart_cancelled' @{ reason = 'exit_mode_mismatch'; round = $round.Number } -Level error
         return
     }
     if ($null -eq $round.ExitAt) {
@@ -852,12 +938,19 @@ function Invoke-Monitor {
 
     $memory = Read-RoundMemory $game.Id $round
     if (-not $memory) {
+        if (-not $round.ExitReadRetried -and $null -eq $state.ArmedAt) {
+            $round.ExitReadRetried = $true
+            $round.ExitAt = $clock.ElapsedMilliseconds - 3000
+            return
+        }
+        Save-RoundSummary $round $null
         $round.Completed = $true
         $state.ArmedAt = $null
         Write-Diagnostic 'close_gate' 'restart_cancelled' @{ reason = 'exit_gpu_read_failed'; round = $round.Number } -Level error
         return
     }
     if ($null -eq $state.ArmedAt) {
+        Add-LiveVramSample $round $memory '離場'
         Save-RoundSummary $round $memory
     }
     $used = [long]$memory.DedicatedUsage
@@ -967,8 +1060,8 @@ $state = @{
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null; Platform = $null
+    LiveSamples = [Collections.Generic.List[object]]::new(); SampleNumber = 0
     Trend = [Collections.Generic.List[object]]::new()
-    StatsWriter = $null; StatsBytes = 0L
 }
 if ($Check) {
     $game = Get-Game
@@ -1091,21 +1184,6 @@ try {
             Set-Status ('PUBG | Error: ' + $_.Exception.Message)
         }
     })
-    $statsItem = $menu.Items.Add('儲存逐場摘要')
-    $statsItem.add_Click({
-        try {
-            if ($state.StatsWriter) {
-                $writer = $state.StatsWriter
-                $state.StatsWriter = $null
-                $writer.Dispose()
-            } else {
-                Enable-RoundSummaryLog
-            }
-        } catch {
-            Write-Diagnostic 'assistant' 'menu_or_startup_error' @{ message = $_.Exception.Message; line = $_.InvocationInfo.ScriptLineNumber } -Level error
-            Set-Status ('PUBG | Error: ' + $_.Exception.Message)
-        }
-    })
     $loggingItem = $menu.Items.Add('記錄診斷日誌')
     $loggingItem.add_Click({
         try {
@@ -1125,7 +1203,6 @@ try {
     })
     $menu.add_Opening({
         $loggingItem.Checked = $null -ne $state.ObservationWriter
-        $statsItem.Checked = $null -ne $state.StatsWriter
         $thresholdItem.Text = if ($null -ne $state.RestartGiB) { '重啟門檻：{0:g} GiB' -f $state.RestartGiB }
         elseif ($null -ne $state.LegacyPercent) { '重啟門檻：{0:g}%' -f $state.LegacyPercent }
         else { '重啟門檻：停用' }
@@ -1210,13 +1287,8 @@ try {
             $state.ObservationError = $_.Exception.Message
             Write-Diagnostic 'assistant' 'diagnostic_start_failed' @{ message = $_.Exception.Message } -Level error
         }
-        try { Enable-RoundSummaryLog }
-        catch {
-            Write-Diagnostic 'assistant' 'round_summary_start_failed' @{ message = $_.Exception.Message } -Level error
-            Set-Status 'PUBG | 無法開啟逐場摘要'
-        }
-        $loggingItem.Checked = $null -ne $state.ObservationWriter
-        $statsItem.Checked = $null -ne $state.StatsWriter
+    }
+    if ($Observe) {
         try { Show-VramTrend }
         catch { Write-Diagnostic 'vram' 'trend_start_failed' @{ message = $_.Exception.Message } -Level error }
     }
@@ -1236,13 +1308,14 @@ try {
 } finally {
     if ($state.RestartAttempt) { Set-RestartStage $state.RestartAttempt.Stage 'Assistant exited before restart completed' 'cancelled' }
     if ($timer) { $timer.Dispose() }
+    Save-VramTrendImage
     if ($state.TrendWindow -and -not $state.TrendWindow.IsDisposed) { $state.TrendWindow.Dispose() }
     if ($tray) { $tray.Visible = $false; $tray.Dispose() }
     if ($menu) { $menu.Dispose() }
     if ($context) { $context.Dispose() }
+    if ($state.Round -and -not $state.Round.SummarySaved) { Save-RoundSummary $state.Round $null }
     Complete-GameDiagnostic 'guardian_exited'
     Disable-DiagnosticLog
-    if ($state.StatsWriter) { $state.StatsWriter.Dispose() }
     if ($ownsMutex) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }
