@@ -1,4 +1,5 @@
 @echo off
+rem Install VRAMWatch for the current user.
 setlocal
 set "PUBG_VRAMWATCH_SOURCE=%~dp0PUBG-VRAMWatch.ps1"
 if not exist "%PUBG_VRAMWATCH_SOURCE%" (
