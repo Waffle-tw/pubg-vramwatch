@@ -25,11 +25,9 @@ if ($CreateShortcut) {
         $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     }
     $arguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $PSCommandPath + '"'
-    if ($Observe) { $arguments += ' -Observe' }
     if ($AdapterInstance) { $arguments += ' -AdapterInstance ' + $AdapterInstance }
     if ($AdapterName) { $arguments += ' -AdapterName "' + $AdapterName + '"' }
     $shortcutName = 'PUBG VRAMWatch.lnk'
-    if ($Observe) { $shortcutName = 'PUBG VRAMWatch - 觀察模式.lnk' }
     $shortcutPath = Join-Path $PSScriptRoot $shortcutName
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($shortcutPath)
@@ -338,7 +336,7 @@ $diagnosticLabels = @{
     platform_detected = '確認顯存平台'; stutter_marked = '卡頓標記'
     restart_status = 'Steam 重啟狀態'
     round_summary = '已記錄逐場顯存'; gpu_query_failed = '顯卡計數器讀取失敗'
-    restart_cancelled = '取消重啟'; would_restart = '已達重啟條件（觀察模式）'
+    restart_cancelled = '取消重啟'
 }
 
 function Write-Diagnostic {
@@ -370,7 +368,7 @@ function Write-Diagnostic {
     }
     $line = '[{0:yyyy-MM-dd HH:mm:ss zzz}] [{1}] [{2}] {3}' -f (Get-Date), $Level.ToUpperInvariant(), $Block, $message
     if ($details) { $line += ' | ' + ($details -join '  ') }
-    try { [Console]::WriteLine($line) } catch {}
+    if ($Observe) { try { [Console]::WriteLine($line) } catch {} }
     if (-not $state.ObservationWriter) { return }
     try {
         $length = $state.ObservationWriter.Encoding.GetByteCount($line + $state.ObservationWriter.NewLine)
@@ -1039,12 +1037,6 @@ function Invoke-RoundExit {
         Set-Status ('PUBG | 離場 | 場內峰值 {0:F2} GiB' -f ($used / 1GB))
         return
     }
-    if ($Observe) {
-        $round.Completed = $true
-        Write-Diagnostic 'close_gate' 'would_restart' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold }
-        Set-Status 'PUBG | 觀察模式 | 達到重啟條件'
-        return
-    }
     if ($null -eq $state.ArmedAt) {
         $state.ArmedAt = $nowMs
         Write-Diagnostic 'close_gate' 'exit_recheck_started' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold; delay_ms = 5000 }
@@ -1097,7 +1089,7 @@ function Invoke-RoundExit {
 }
 
 $settingsKey = 'HKEY_CURRENT_USER\Software\PUBG-VRAM-Guardian'
-$observationRoot = if ($Portable) { Join-Path $PSScriptRoot 'Data' }
+$observationRoot = if ($Portable) { Join-Path $PSScriptRoot 'Log' }
 else { Join-Path $env:LOCALAPPDATA 'PUBG-VRAMWatch\Log' }
 $portableThresholdPath = Join-Path $observationRoot 'restart-threshold.txt'
 $restartGiB = $null
@@ -1183,6 +1175,13 @@ try {
     if (-not $ownsMutex) {
         Write-Diagnostic 'assistant' 'already_running' @{ message = 'Another assistant instance is running.' } -Level error
         return
+    }
+    if ($Observe) {
+        try { Enable-DiagnosticLog }
+        catch {
+            $state.ObservationError = $_.Exception.Message
+            Write-Diagnostic 'assistant' 'diagnostic_start_failed' @{ message = $_.Exception.Message } -Level error
+        }
     }
     Write-Diagnostic 'assistant' 'assistant_started' @{ observe = [bool]$Observe; pid = $PID }
 

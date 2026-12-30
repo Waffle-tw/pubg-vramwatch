@@ -1,5 +1,5 @@
 @echo off
-rem Run portable observation without restarting PUBG.
+rem Open the portable monitor with diagnostics and the trend window.
 setlocal
 set "PUBG_VRAMWATCH_SCRIPT=%~dp0PUBG-VRAMWatch.ps1"
 if not exist "%PUBG_VRAMWATCH_SCRIPT%" (

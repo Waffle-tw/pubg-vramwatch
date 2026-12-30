@@ -63,30 +63,27 @@ try {
     Assert-True (-not $state.GpuPending) 'GPU query did not complete'
     Assert-Equal $sample.DedicatedUsage 2 'Stale GPU result was not discarded'
 } finally { Close-GpuWorker }
-# Explicitly stub all side effects; observation mode may never close or start a game.
+# Verify both launch modes use the same exit and restart rules.
 function Set-Status { param($Message) }
 function Write-Diagnostic { param($Block,$Kind,$Data,$Level) }
 function Add-LiveVramSample {}
 function Save-RoundSummary { param($Round) $Round.SummarySaved = $true }
 function Read-RoundMemory { throw 'Exit must not query VRAM' }
 function Get-Game { throw 'Game close path reached unexpectedly' }
-$Observe = $true
 $match = [datetime]::UtcNow
 $game = [pscustomobject]@{ Id = 1 }
 $state = @{
     Round = @{ Match = $match; Number = 1; Completed = $false; FirstInGame = 9GB; Peak = 11GB }
     ArmedAt = $null; RestartGiB = 10.5; GpuPending = $true
 }
-Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 0
-Assert-True $state.Round.Completed 'Observation did not finish exit evaluation'
-Assert-True ($null -eq $state.ArmedAt) 'Observation must never arm a restart'
-Assert-True (-not $state.GpuPending) 'Exit should discard the pending sample'
-$Observe = $false
-$state.Round.Completed = $false
-Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 1
-Assert-Equal $state.ArmedAt 1 'In-game peak should arm the restart at exit'
-Invoke-RoundExit -Game $game -Started $match -Phase 'In game' -Match $match.AddMinutes(1) -NowMs 2
-Assert-True ($null -eq $state.ArmedAt) 'A new match cancels the pending restart'
+foreach ($Observe in $true, $false) {
+    $state.GpuPending = $true
+    Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 1
+    Assert-Equal $state.ArmedAt 1 'Either launch mode should arm from the in-game peak'
+    Assert-True (-not $state.GpuPending) 'Exit should discard the pending sample'
+    Invoke-RoundExit -Game $game -Started $match -Phase 'In game' -Match $match.AddMinutes(1) -NowMs 2
+    Assert-True ($null -eq $state.ArmedAt) 'A new match cancels the pending restart'
+}
 $state.Round.FirstInGame = $null
 Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 3
 Assert-True $state.Round.Completed 'Missing sample should finish evaluation'
