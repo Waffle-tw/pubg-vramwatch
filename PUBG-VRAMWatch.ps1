@@ -1065,11 +1065,15 @@ function Invoke-RoundExit {
         $round.ExitAt = $nowMs
         $round.Probe = $null
         if ($null -ne $state.RestartGiB) {
-            Write-Diagnostic 'close_gate' 'exit_confirmation_started' @{ round = $round.Number; phase = $phase; delay_ms = 5000 }
+            Write-Diagnostic 'close_gate' 'exit_confirmation_started' @{ round = $round.Number; phase = $phase; delay_ms = 8000 }
         }
     }
-    if ($nowMs - $round.ExitAt -lt 5000) { return }
-    if ($null -ne $state.ArmedAt -and $nowMs - $state.ArmedAt -lt 5000) { return }
+    if ($null -ne $state.ArmedAt) {
+        if ($nowMs - $state.ArmedAt -lt 5000) { return }
+    } else {
+        $sampleAt = if ($round.ExitReadRetried) { $round.ExitRetryAt } else { $round.ExitAt + 8000 }
+        if ($nowMs -lt $sampleAt) { return }
+    }
 
     $memory = Read-RoundMemory $game.Id $round
     if ($state.GpuPending) { return }
@@ -1077,7 +1081,7 @@ function Invoke-RoundExit {
     if (-not $memory) {
         if (-not $round.ExitReadRetried -and $null -eq $state.ArmedAt) {
             $round.ExitReadRetried = $true
-            $round.ExitAt = $clock.ElapsedMilliseconds - 3000
+            $round.ExitRetryAt = $nowMs + 2000
             return
         }
         Save-RoundSummary $round $null

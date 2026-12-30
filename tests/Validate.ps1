@@ -68,12 +68,28 @@ function Set-Status { param($Message) }
 function Write-Diagnostic { param($Block,$Kind,$Data,$Level) }
 function Add-LiveVramSample {}
 function Save-RoundSummary { param($Round,$Memory) $Round.SummarySaved = $true }
-function Read-RoundMemory { [pscustomobject]@{ Name = 'mock'; DedicatedUsage = 11GB; SharedUsage = 0 } }
+$exitReads = 0
+function Read-RoundMemory {
+    $script:exitReads++
+    if ($script:exitReads -eq 1) { return }
+    [pscustomobject]@{ Name = 'mock'; DedicatedUsage = 11GB; SharedUsage = 0 }
+}
 function Get-Game { throw 'Game close path reached in observation mode' }
 $Observe = $true
 $match = [datetime]::UtcNow
-$state = @{ Round = @{ Match = $match; Number = 1; ExitAt = 0L; Completed = $false }; ArmedAt = $null; RestartGiB = 10.5; GpuPending = $false }
-Invoke-RoundExit -Game ([pscustomobject]@{Id=1}) -Started $match -Phase 'Exit logged' -Match $match -NowMs 6000
+$game = [pscustomobject]@{ Id = 1 }
+$clock = [pscustomobject]@{ ElapsedMilliseconds = 0L }
+$state = @{ Round = @{ Match = $match; Number = 1; Completed = $false }; ArmedAt = $null; RestartGiB = 10.5; GpuPending = $false }
+foreach ($tick in 0, 7999, 8000, 9999) {
+    $clock.ElapsedMilliseconds = $tick
+    Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs $tick
+    Assert-Equal $exitReads ([int]($tick -ge 8000)) 'Exit query dispatched at the wrong time'
+}
+Assert-Equal $state.Round.ExitAt 0 'Retry shifted the original exit timestamp'
+Assert-True (-not $state.Round.Completed) 'Exit should wait for the retry'
+$clock.ElapsedMilliseconds = 10000
+Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 10000
+Assert-Equal $exitReads 2 'Exit retry did not take a fresh sample'
 Assert-True $state.Round.Completed 'Observation did not finish exit evaluation'
 Assert-True ($null -eq $state.ArmedAt) 'Observation must never arm a restart'
 Write-Host 'VRAMWatch validation passed.'
