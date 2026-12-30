@@ -99,17 +99,17 @@ function Read-RoundMemory {
 Invoke-InGame $game $match 0
 Invoke-InGame $game $match 59999
 Assert-Equal $sampleCalls 0 'The first sample must wait 60 seconds'
-foreach ($tick in 60000, 85000, 110000, 135000, 160000, 190000) { Invoke-InGame $game $match $tick }
+foreach ($tick in 60000, 75000, 90000, 105000, 120000, 150000) { Invoke-InGame $game $match $tick }
 Assert-Equal $sampleCalls 5 'A long round must stop after five reads'
 Assert-Equal $state.Round.SampleUsed 3GB 'Save the arithmetic mean'
 Assert-Equal $chartPoints 1 'Only one chart point per round'
 $newMatch = $match.AddMinutes(5)
-foreach ($tick in 300000, 360000, 385000, 410000) { Invoke-InGame $game $newMatch $tick }
+foreach ($tick in 300000, 360000, 375000, 390000) { Invoke-InGame $game $newMatch $tick }
 Save-RoundSummary $state.Round
 Assert-Equal $state.Round.SampleUsed 7GB 'Three readings are enough to save a round'
 Assert-Equal $chartPoints 2 'Closing a round with three samples adds one point'
 $shortMatch = $match.AddMinutes(8)
-foreach ($tick in 480000, 540000, 565000) { Invoke-InGame $game $shortMatch $tick }
+foreach ($tick in 480000, 540000, 555000) { Invoke-InGame $game $shortMatch $tick }
 Save-RoundSummary $state.Round
 Assert-True ($null -eq $state.Round.SampleUsed) 'Two readings must be excluded'
 Assert-Equal $chartPoints 2 'An incomplete round must not add a point'
@@ -119,7 +119,7 @@ function Read-RoundMemory {
     $script:sampleCalls++
     [pscustomobject]@{ DedicatedUsage = 9GB + ($script:sampleCalls * 16MB); SharedUsage = 0 }
 }
-foreach ($tick in 600000, 660000, 685000, 710000, 735000) { Invoke-InGame $game $stableMatch $tick }
+foreach ($tick in 600000, 660000, 675000, 690000, 705000) { Invoke-InGame $game $stableMatch $tick }
 Assert-Equal $sampleCalls 3 'Stop once the readings stabilize'
 Assert-Equal $state.Round.SampleUsed (9GB + 32MB) 'Save the stable average'
 $failedMatch = $match.AddMinutes(15)

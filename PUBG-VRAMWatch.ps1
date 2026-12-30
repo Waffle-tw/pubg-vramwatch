@@ -1038,7 +1038,7 @@ function Invoke-InGame {
         }
         return
     }
-    $delay = if ($memory) { Get-Random -Minimum 15000 -Maximum 25001 } else { 45000 }
+    $delay = if ($memory) { 15000 } else { 45000 }
     $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
     if (-not $memory) {
         Write-Diagnostic 'vram' 'sample_deferred' @{
