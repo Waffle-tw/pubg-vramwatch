@@ -266,14 +266,17 @@ function Get-MatchLogState {
 }
 
 function Clear-OldGuardianLogs {
-    param([string]$Directory, [datetime]$NowUtc)
+    param([string]$Directory, [datetime]$NowUtc, [switch]$Images)
     $root = Get-Item -LiteralPath $Directory
     if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
 
     $cutoff = $NowUtc.AddDays(-14)
-    $logs = @(Get-ChildItem -LiteralPath $root.FullName -File -Filter '*.log' |
+    $filter = if ($Images) { '*.png' } else { '*.log' }
+    $namePattern = if ($Images) { '^Trend-\d{8}-\d{9}-\d+\.png$' }
+    else { '^VRAM-\d{8}-\d{4}(?:-\d+)?\.log$' }
+    $logs = @(Get-ChildItem -LiteralPath $root.FullName -File -Filter $filter |
         Where-Object {
-            $_.Name -match '^VRAM-\d{8}-\d{4}(?:-\d+)?\.log$' -and
+            $_.Name -match $namePattern -and
             -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
         } | Sort-Object -Property LastWriteTimeUtc, Name -Descending)
     $kept = 0
@@ -293,7 +296,8 @@ function Complete-GameDiagnostic {
     $state.DiagnosticOpen = $false
 }
 
-function Enable-DiagnosticLog {
+function Open-DiagnosticLog {
+    if ($state.ObservationWriter -or $state.ObservationLimitReached) { return }
     New-Item -ItemType Directory -Path $observationRoot -Force | Out-Null
     Clear-OldGuardianLogs -Directory $observationRoot -NowUtc ([datetime]::UtcNow)
     $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
@@ -308,6 +312,11 @@ function Enable-DiagnosticLog {
     $state.ObservationBytes = 0L
     $state.ObservationError = $null
     $state.ObservationLimitReached = $false
+}
+
+function Enable-DiagnosticLog {
+    Open-DiagnosticLog
+    $state.FullDiagnostics = $null -ne $state.ObservationWriter
     Write-Diagnostic 'assistant' 'start' @{
         observe = [bool]$Observe; threshold_gib = $state.RestartGiB
         adapter = $AdapterInstance; adapter_name = $AdapterName
@@ -316,13 +325,9 @@ function Enable-DiagnosticLog {
 }
 
 function Disable-DiagnosticLog {
-    if (-not $state.ObservationWriter) { return }
+    if (-not $state.FullDiagnostics) { return }
     Write-Diagnostic 'assistant' 'end' @{}
-    if ($state.ObservationWriter) {
-        $writer = $state.ObservationWriter
-        $state.ObservationWriter = $null
-        $writer.Dispose()
-    }
+    $state.FullDiagnostics = $false
 }
 
 $diagnosticLabels = @{
@@ -345,9 +350,10 @@ function Write-Diagnostic {
         [string]$Block,
         [string]$Kind,
         [System.Collections.IDictionary]$Data,
-        [ValidateSet('info', 'warn', 'error')][string]$Level = 'info'
+        [ValidateSet('info', 'warn', 'error')][string]$Level = 'info',
+        [switch]$Startup
     )
-    if (-not $Observe -and -not $state.ObservationWriter) { return }
+    if (-not $Observe -and -not $state.FullDiagnostics -and -not $Startup) { return }
     $message = if ($diagnosticLabels.ContainsKey($Kind)) { $diagnosticLabels[$Kind] } else { $Kind.Replace('_',' ') }
     if ($Data.message) { $message += '。' + ([string]$Data.message -replace '[\r\n]+',' ') }
     $flat = @{}
@@ -369,8 +375,10 @@ function Write-Diagnostic {
     $line = '[{0:yyyy-MM-dd HH:mm:ss zzz}] [{1}] [{2}] {3}' -f (Get-Date), $Level.ToUpperInvariant(), $Block, $message
     if ($details) { $line += ' | ' + ($details -join '  ') }
     if ($Observe) { try { [Console]::WriteLine($line) } catch {} }
-    if (-not $state.ObservationWriter) { return }
+    if (-not $Startup -and -not $state.FullDiagnostics) { return }
     try {
+        if ($Startup) { Open-DiagnosticLog }
+        if (-not $state.ObservationWriter) { return }
         $length = $state.ObservationWriter.Encoding.GetByteCount($line + $state.ObservationWriter.NewLine)
         if (($state.ObservationBytes + $length) -gt 5MB) {
             $state.ObservationWriter.Dispose()
@@ -492,16 +500,8 @@ public static void StopWatching() {
 }
 
 function Write-PubgLaunchTrace {
-    param([string]$Message, [switch]$Reset)
-    try {
-        [void][IO.Directory]::CreateDirectory($observationRoot)
-        $path = Join-Path $observationRoot 'Startup.log'
-        $line = '[{0:yyyy-MM-dd HH:mm:ss.fff zzz}] {1}{2}' -f (Get-Date), $Message, [Environment]::NewLine
-        if ($Reset) { [IO.File]::WriteAllText($path, $line, [Text.Encoding]::UTF8) }
-        else { [IO.File]::AppendAllText($path, $line, [Text.Encoding]::UTF8) }
-    } catch {
-        Write-Diagnostic 'steam_restart' 'startup_log_failed' @{ message = $_.Exception.Message } -Level warn
-    }
+    param([string]$Message)
+    Write-Diagnostic 'steam_restart' 'startup_window' @{ message = $Message } -Startup
 }
 
 function Request-PubgForeground {
@@ -532,7 +532,7 @@ function Request-PubgForeground {
 function Watch-PubgLaunchWindow {
     $state.LaunchWindowGame = $null
     $state.LaunchWindowHookActive = $false
-    Write-PubgLaunchTrace '開始等待 PUBG 視窗顯示通知，等候上限 180 秒。' -Reset
+    Write-PubgLaunchTrace '開始等待 PUBG 視窗顯示通知，等候上限 180 秒。'
     try {
         Initialize-PubgWindowEvents
         [VRAMWatch.WindowFocus]::Watch([Action[IntPtr]]{
@@ -819,6 +819,7 @@ function Save-VramTrendImage {
     try {
         Show-VramTrend -Hidden
         [void][IO.Directory]::CreateDirectory($observationRoot)
+        Clear-OldGuardianLogs -Directory $observationRoot -NowUtc ([datetime]::UtcNow) -Images
         $path = Join-Path $observationRoot ('Trend-{0:yyyyMMdd-HHmmssfff}-{1}.png' -f (Get-Date), $PID)
         $chart = $state.TrendChart
         if (-not $state.TrendWindow.Visible) { $chart.Size = [Drawing.Size]::new(1600, 850) }
@@ -1234,7 +1235,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false
-    ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
+    FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null; Platform = $null
     LiveSamples = [Collections.Generic.List[object]]::new(); SampleNumber = 0
@@ -1552,7 +1553,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $loggingItem = $menu.Items.Add('記錄診斷日誌')
     $loggingItem.add_Click({
         try {
-            if ($state.ObservationWriter) {
+            if ($state.FullDiagnostics -and $state.ObservationWriter) {
                 Disable-DiagnosticLog
                 Set-Status 'PUBG | Diagnostic logging stopped'
             } else {
@@ -1563,11 +1564,11 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             $state.ObservationError = $_.Exception.Message
             Set-Status 'PUBG | Diagnostic log error'
         } finally {
-            $loggingItem.Checked = $null -ne $state.ObservationWriter
+            $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
         }
     })
     $menu.add_Opening({
-        $loggingItem.Checked = $null -ne $state.ObservationWriter
+        $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
         $thresholdItem.Text = if ($null -ne $state.RestartGiB) { '重啟門檻：{0:g} GiB' -f $state.RestartGiB }
         else { '重啟門檻：停用' }
         $suggested = Get-SuggestedThreshold
@@ -1579,7 +1580,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $markItem = $diagMenu.DropDownItems.Add('標記卡頓')
     $markItem.add_Click({
         $sample = $state.LastMemorySample
-        if (-not $sample -or (-not $Observe -and -not $state.ObservationWriter)) {
+        if (-not $sample -or (-not $Observe -and (-not $state.FullDiagnostics -or -not $state.ObservationWriter))) {
             Set-Status 'PUBG | 請先開啟診斷日誌並取得顯存樣本'
             return
         }
@@ -1694,6 +1695,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     if ($state.Round -and -not $state.Round.SummarySaved) { Save-RoundSummary $state.Round }
     Complete-GameDiagnostic 'guardian_exited'
     Disable-DiagnosticLog
+    if ($state.ObservationWriter) { $state.ObservationWriter.Dispose() }
     if ($ownsMutex) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }
