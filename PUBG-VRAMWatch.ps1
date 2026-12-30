@@ -889,13 +889,6 @@ function Invoke-SteamLifecycle {
     if ($null -ne $state.LaunchUntil) {
         $launchSteam = Get-SteamPubgState
         $launchGame = $state.LaunchWindowGame
-        if (-not $state.LaunchWindowHookActive) {
-            $launchGame = Get-Game
-            if ($launchGame -and $state.ForegroundWindow -ne $launchGame.MainWindowHandle) {
-                $state.ForegroundWindow = $launchGame.MainWindowHandle
-                Request-PubgForeground $state.ForegroundWindow
-            }
-        }
         if ($launchGame -and $launchGame.HasExited) { $launchGame = $null }
         if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
