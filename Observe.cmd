@@ -9,4 +9,4 @@ if not exist "%PUBG_VRAMWATCH_SCRIPT%" (
     exit /b 1
 )
 
-start "" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy RemoteSigned -Command "try { Unblock-File -LiteralPath $env:PUBG_VRAMWATCH_SCRIPT -ErrorAction Stop; & $env:PUBG_VRAMWATCH_SCRIPT -Observe -ConsoleDiagnostics -Portable } catch { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PUBG VRAMWatch') }"
+start "" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy RemoteSigned -Command "try { Unblock-File -LiteralPath $env:PUBG_VRAMWATCH_SCRIPT -ErrorAction Stop; & $env:PUBG_VRAMWATCH_SCRIPT -Observe -Portable } catch { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PUBG VRAMWatch') }"

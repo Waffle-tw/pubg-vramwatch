@@ -1,0 +1,23 @@
+name: Validate PowerShell
+on:
+  pull_request:
+    paths:
+      - '**.ps1'
+      - '**.cmd'
+      - '.github/workflows/validate.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**.ps1'
+      - '**.cmd'
+      - '.github/workflows/validate.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Windows PowerShell syntax and mocked behavior
+        shell: powershell
+        run: .\tests\Validate.ps1
