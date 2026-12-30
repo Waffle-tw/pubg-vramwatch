@@ -497,6 +497,8 @@ function Request-PubgForeground {
 }
 
 function Watch-PubgLaunchWindow {
+    $state.LaunchWindowGame = $null
+    $state.LaunchWindowHookActive = $false
     try {
         Initialize-PubgWindowEvents
         [VRAMWatch.WindowFocus]::Watch([Action[IntPtr]]{
@@ -505,12 +507,14 @@ function Watch-PubgLaunchWindow {
                 if ($null -eq $state.LaunchUntil -or $state.ForegroundWindow -eq $Handle) { return }
                 $game = Get-Game -Refresh
                 if (-not $game -or $game.MainWindowHandle -ne $Handle) { return }
+                $state.LaunchWindowGame = $game
                 $state.ForegroundWindow = $Handle
                 Request-PubgForeground $Handle
             } catch {
                 Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
             }
         })
+        $state.LaunchWindowHookActive = $true
     } catch {
         Write-Diagnostic 'steam_restart' 'window_event_hook_failed' @{ message = $_.Exception.Message } -Level warn
     }
@@ -884,11 +888,15 @@ function Invoke-SteamLifecycle {
     if ($clock.Elapsed.TotalSeconds -lt $state.QuietUntil) { return $true }
     if ($null -ne $state.LaunchUntil) {
         $launchSteam = Get-SteamPubgState
-        $launchGame = Get-Game
-        if ($launchGame -and $state.ForegroundWindow -ne $launchGame.MainWindowHandle) {
-            $state.ForegroundWindow = $launchGame.MainWindowHandle
-            Request-PubgForeground $state.ForegroundWindow
+        $launchGame = $state.LaunchWindowGame
+        if (-not $state.LaunchWindowHookActive) {
+            $launchGame = Get-Game
+            if ($launchGame -and $state.ForegroundWindow -ne $launchGame.MainWindowHandle) {
+                $state.ForegroundWindow = $launchGame.MainWindowHandle
+                Request-PubgForeground $state.ForegroundWindow
+            }
         }
+        if ($launchGame -and $launchGame.HasExited) { $launchGame = $null }
         if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
             if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
@@ -1191,6 +1199,7 @@ $state = @{
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
+    LaunchWindowGame = $null; LaunchWindowHookActive = $false
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null; Platform = $null
@@ -1622,6 +1631,14 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         } elseif ($steam.Running -eq 1) {
             $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
             Watch-PubgLaunchWindow
+            # Steam could have shown the window between the initial probe and hook registration.
+            if ($state.LaunchWindowHookActive) {
+                $state.LaunchWindowGame = Get-Game -Refresh
+                if ($state.LaunchWindowGame) {
+                    $state.ForegroundWindow = $state.LaunchWindowGame.MainWindowHandle
+                    Request-PubgForeground $state.ForegroundWindow
+                }
+            }
         } else {
             Set-Status 'PUBG | Steam 狀態無法確認，請從 Steam 啟動遊戲'
         }
