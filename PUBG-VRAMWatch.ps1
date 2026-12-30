@@ -391,7 +391,7 @@ function Set-Status {
     param([string]$Message)
     if ($state.ObservationError) { $Message += ' | Log write failed' }
     elseif ($state.ObservationLimitReached) { $Message += ' | Log size limit reached' }
-    $tooltip = "顯存監控重啟助手｜$Message"
+    $tooltip = "VRAMWatch｜$modeLabel`n$Message"
     $tooltip = $tooltip.Substring(0, [Math]::Min(63, $tooltip.Length))
     if ($tray.Text -ne $tooltip) { $tray.Text = $tooltip }
     if ($statusItem.Text -ne $Message) { $statusItem.Text = $Message }
@@ -1384,7 +1384,10 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     } catch {
         Write-Warning ('Could not load the tray icon: ' + $_.Exception.Message)
     }
+    $modeLabel = if ($Portable) { '可攜觀察版' } else { '安裝版' }
     $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $modeItem = $menu.Items.Add("VRAMWatch｜$modeLabel")
+    $modeItem.Enabled = $false
     $statusItem = $menu.Items.Add('Starting...')
     $statusItem.Enabled = $false
     $thresholdItem = $menu.Items.Add('設定重啟門檻')
