@@ -85,6 +85,7 @@ namespace PubgGuardian
             public string Name { get; set; }
             public string Prefix { get; set; }
             public ulong DedicatedBytes { get; set; }
+            public ulong SharedBytes { get; set; }
             public bool IsSoftware { get; set; }
         }
 
@@ -126,6 +127,7 @@ namespace PubgGuardian
                             Name = info.Name,
                             Prefix = String.Format("luid_0x{0:X8}_0x{1:X8}", unchecked((uint)info.LuidHigh), info.LuidLow),
                             DedicatedBytes = info.DedicatedVideoMemory.ToUInt64(),
+                            SharedBytes = info.SharedSystemMemory.ToUInt64(),
                             IsSoftware = (info.Flags & 2) != 0
                         });
                     }
@@ -159,6 +161,7 @@ function Get-AdapterMemory {
                 Name = $adapterRows[0].Name
                 Model = $adapter.Name
                 Capacity = $adapter.DedicatedBytes
+                SharedCapacity = $adapter.SharedBytes
                 DedicatedUsage = $adapterRows[0].DedicatedUsage
                 SharedUsage = $adapterRows[0].SharedUsage
             }
@@ -735,7 +738,7 @@ function Show-VramTrend {
     $form = [Windows.Forms.Form]::new()
     try {
         $form.Text = '顯存監控重啟助手｜本次遊玩'
-        $form.Size = [Drawing.Size]::new(760, 460)
+        $form.Size = [Drawing.Size]::new(800, 640)
         $form.StartPosition = 'CenterScreen'
         $chart = [Windows.Forms.DataVisualization.Charting.Chart]::new()
         $chart.Dock = 'Fill'
@@ -746,15 +749,24 @@ function Show-VramTrend {
         $saveButton.Height = 34
         $form.Controls.Add($saveButton)
         $saveButton.add_Click({ Save-VramTrendImage })
-        $area = [Windows.Forms.DataVisualization.Charting.ChartArea]::new('VRAM')
-        $chart.ChartAreas.Add($area)
-        $area.AxisX.Title = '場次'
-        $area.AxisX.Interval = 1
-        $area.AxisY.Title = '專用顯存（GiB）'
-        $series = [Windows.Forms.DataVisualization.Charting.Series]::new('回大廳')
-        $chart.Series.Add($series)
-        $series.ChartType = 'Point'
-        $series.MarkerStyle = 'Circle'
+        $panels = @(
+            @{ Name = 'Dedicated'; Label = '專用顯存（GiB）'; Color = [Drawing.Color]::RoyalBlue; Marker = 'Circle' }
+            @{ Name = 'Shared'; Label = '共用 GPU 記憶體（GiB）'; Color = [Drawing.Color]::DarkOrange; Marker = 'Diamond' }
+        )
+        foreach ($panel in $panels) {
+            $area = [Windows.Forms.DataVisualization.Charting.ChartArea]::new($panel.Name)
+            $chart.ChartAreas.Add($area)
+            $area.AxisX.Title = '場次'
+            $area.AxisX.Interval = 1
+            $area.AxisY.Title = $panel.Label
+            $area.AxisY.Minimum = 0
+            $series = [Windows.Forms.DataVisualization.Charting.Series]::new($panel.Name)
+            $chart.Series.Add($series)
+            $series.ChartArea = $panel.Name
+            $series.ChartType = 'Point'
+            $series.Color = $panel.Color
+            $series.MarkerStyle = $panel.Marker
+        }
         $state.TrendWindow = $form
         $state.TrendChart = $chart
         Update-VramTrend
@@ -787,6 +799,8 @@ function Save-VramTrendImage {
 function Add-LiveVramSample {
     param($Round)
     if ($state.LiveSamples.Count -ge 4096) { $state.LiveSamples.RemoveAt(0) }
+    $state.TrendDedicatedCapacity = [Math]::Max([long]$state.TrendDedicatedCapacity, [long]$Round.Samples[0].Capacity)
+    $state.TrendSharedCapacity = [Math]::Max([long]$state.TrendSharedCapacity, [long]$Round.Samples[0].SharedCapacity)
     $state.LiveSamples.Add([pscustomobject]@{
         Round = $Round.Number
         Samples = $Round.Samples.ToArray()
@@ -798,12 +812,24 @@ function Update-VramTrend {
     if (-not $state.TrendWindow -or $state.TrendWindow.IsDisposed) { return }
     $chart = $state.TrendChart
     try {
-        $area = $chart.ChartAreas[0]
-        $series = $chart.Series[0]
-        $area.AxisX.Title = '場次'
+        $area = $chart.ChartAreas['Dedicated']
+        $sharedArea = $chart.ChartAreas['Shared']
+        $series = $chart.Series['Dedicated']
+        $sharedSeries = $chart.Series['Shared']
+        if ($state.TrendDedicatedCapacity -gt 0) { $area.AxisY.Maximum = $state.TrendDedicatedCapacity / 1GB }
+        if ($state.TrendSharedCapacity -gt 0) { $sharedArea.AxisY.Maximum = $state.TrendSharedCapacity / 1GB }
         if ($state.LiveSamples.Count) {
             $first = $state.LiveSamples[0].Round
-            while ($series.Points.Count -and $series.Points[0].XValue -lt $first) { $series.Points.RemoveAt(0) }
+            $end = $state.LiveSamples[$state.LiveSamples.Count - 1].Round
+            foreach ($panelArea in $area, $sharedArea) {
+                $panelArea.AxisX.Minimum = $first - 1
+                $panelArea.AxisX.Maximum = $end + 1
+            }
+            foreach ($panelSeries in $series, $sharedSeries) {
+                while ($panelSeries.Points.Count -and $panelSeries.Points[0].XValue -lt $first) {
+                    $panelSeries.Points.RemoveAt(0)
+                }
+            }
             $last = if ($series.Points.Count) { $series.Points[$series.Points.Count - 1].XValue } else { $first - 1 }
             $start = $state.LiveSamples.Count
             while ($start -gt 0 -and $state.LiveSamples[$start - 1].Round -gt $last) { $start-- }
@@ -812,10 +838,14 @@ function Update-VramTrend {
                 foreach ($sample in $group.Samples) {
                     $n = $series.Points.AddXY([double]$group.Round, [double]($sample.DedicatedUsage / 1GB))
                     $series.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜專用 {2:F2} GiB' -f $sample.Time, $group.Round, ($sample.DedicatedUsage / 1GB)
+                    if ($null -ne $sample.SharedUsage) {
+                        $sharedPoint = $sharedSeries.Points.AddXY([double]$group.Round, [double]($sample.SharedUsage / 1GB))
+                        $sharedSeries.Points[$sharedPoint].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜共用 {2:F2} GiB' -f $sample.Time, $group.Round, ($sample.SharedUsage / 1GB)
+                    }
                 }
             }
         }
-        $title = if ($series.Points.Count) { '每場專用顯存｜實測分布' } else { '等待進場與首次顯存採樣' }
+        $title = if ($series.Points.Count) { '每場 GPU 記憶體｜實測分布' } else { '等待進場與首次顯存採樣' }
         if (-not $chart.Titles.Count) { [void]$chart.Titles.Add($title) }
         elseif ($chart.Titles[0].Text -ne $title) { $chart.Titles[0].Text = $title }
     } catch {
@@ -1019,6 +1049,7 @@ function Invoke-InGame {
     if ($memory) {
         $round.Samples.Add([pscustomobject]@{
             DedicatedUsage = $memory.DedicatedUsage; SharedUsage = $memory.SharedUsage; Time = Get-Date
+            Capacity = $memory.Capacity; SharedCapacity = $memory.SharedCapacity
         })
         if ($round.Samples.Count -ge 3) {
             $dedicated = $round.Samples | Measure-Object -Property DedicatedUsage -Minimum -Maximum
@@ -1157,7 +1188,7 @@ $state = @{
     FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null
-    LiveSamples = [Collections.Generic.List[object]]::new()
+    LiveSamples = [Collections.Generic.List[object]]::new(); TrendDedicatedCapacity = 0L; TrendSharedCapacity = 0L
 }
 if ($Check) {
     $game = Get-Game
