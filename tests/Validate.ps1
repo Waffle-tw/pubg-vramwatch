@@ -113,4 +113,20 @@ foreach ($tick in 480000, 540000, 565000) { Invoke-InGame $game $shortMatch $tic
 Save-RoundSummary $state.Round
 Assert-True ($null -eq $state.Round.SampleUsed) 'Two readings must be excluded'
 Assert-Equal $chartPoints 2 'An incomplete round must not add a point'
+$stableMatch = $match.AddMinutes(10)
+$sampleCalls = 0
+function Read-RoundMemory {
+    $script:sampleCalls++
+    [pscustomobject]@{ DedicatedUsage = 9GB + ($script:sampleCalls * 16MB); SharedUsage = 0 }
+}
+foreach ($tick in 600000, 660000, 685000, 710000, 735000) { Invoke-InGame $game $stableMatch $tick }
+Assert-Equal $sampleCalls 3 'Stop once the readings stabilize'
+Assert-Equal $state.Round.SampleUsed (9GB + 32MB) 'Save the stable average'
+$failedMatch = $match.AddMinutes(15)
+$sampleCalls = 0
+function Read-RoundMemory { $script:sampleCalls++ }
+foreach ($tick in 900000, 960000, 1004999) { Invoke-InGame $game $failedMatch $tick }
+Assert-Equal $sampleCalls 1 'A failed read must delay the next read by 45 seconds'
+Invoke-InGame $game $failedMatch 1005000
+Assert-Equal $sampleCalls 2 'Sampling may resume after the delay'
 Write-Host 'VRAMWatch validation passed.'

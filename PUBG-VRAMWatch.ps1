@@ -1018,19 +1018,33 @@ function Invoke-InGame {
         }
     }
     $round = $state.Round
-    if ($round.SummarySaved -or $nowMs -lt $round.NextAt) { return }
+    if ($round.SummarySaved -or ($nowMs -lt $round.NextAt -and -not $round.SamplePending)) { return }
     $memory = Read-RoundMemory $game.Id $round
-    if ($state.GpuPending) { return }
+    $round.SamplePending = $state.GpuPending
+    if ($round.SamplePending) { return }
     $round.Attempts++
-    if ($memory) { $round.Samples.Add($memory) }
-    if ($round.Attempts -ge 5) {
+    $stable = $false
+    if ($memory) {
+        $round.Samples.Add($memory)
+        if ($round.Samples.Count -ge 3) {
+            $dedicated = $round.Samples | Measure-Object -Property DedicatedUsage -Minimum -Maximum
+            $stable = ($dedicated.Maximum - $dedicated.Minimum) -le 128MB
+        }
+    }
+    if ($stable -or $round.Attempts -ge 5) {
         Save-RoundSummary $round
         if ($null -ne $round.SampleUsed) {
             Set-Status ('PUBG | 第 {0} 場 | 專用平均 {1:F2} GiB' -f $round.Number, ($round.SampleUsed / 1GB))
         }
         return
     }
-    $round.NextAt = $nowMs + (Get-Random -Minimum 15000 -Maximum 25001)
+    $delay = if ($memory) { Get-Random -Minimum 15000 -Maximum 25001 } else { 45000 }
+    $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
+    if (-not $memory) {
+        Write-Diagnostic 'vram' 'sample_deferred' @{
+            message = '顯存讀取失敗，下一筆至少延後 45 秒'; round = $round.Number
+        }
+    }
 }
 
 function Invoke-RoundExit {
@@ -1480,6 +1494,13 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $diagMenu = $menu.Items.Add('診斷工具')
     $markItem = $diagMenu.DropDownItems.Add('標記卡頓')
     $markItem.add_Click({
+        $round = $state.Round
+        if ($state.LogTail.Phase -eq 'In game' -and $round -and -not $round.SummarySaved) {
+            $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($clock.ElapsedMilliseconds + 45000))
+            Write-Diagnostic 'vram' 'sample_deferred' @{
+                message = '已標記卡頓，下一筆採樣至少暫緩至標記後 45 秒'; round = $round.Number
+            }
+        }
         $sample = $state.LastMemorySample
         if (-not $sample -or (-not $Observe -and (-not $state.FullDiagnostics -or -not $state.ObservationWriter))) {
             Set-Status 'PUBG | 請先開啟診斷日誌並取得顯存樣本'
