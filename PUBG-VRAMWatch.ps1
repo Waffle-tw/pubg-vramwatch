@@ -426,34 +426,106 @@ function Set-RestartStage {
     Set-Status $line
 }
 
-function Request-PubgForeground {
-    param([IntPtr]$Handle)
-    try {
-        if (-not ('VRAMWatch.WindowFocus' -as [type])) {
-            Add-Type -Namespace VRAMWatch -Name WindowFocus -MemberDefinition @'
+function Initialize-PubgWindowEvents {
+    if ('VRAMWatch.WindowFocus' -as [type]) { return }
+    Add-Type -Namespace VRAMWatch -Name WindowFocus -MemberDefinition @'
+private delegate void WindowEvent(System.IntPtr hook, uint eventId, System.IntPtr hwnd,
+    int objectId, int childId, uint threadId, uint eventTime);
+private static WindowEvent callback;
+private static System.Runtime.InteropServices.GCHandle callbackRoot;
+private static System.IntPtr showHook;
+
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+private static extern System.IntPtr SetWinEventHook(uint firstEvent, uint lastEvent,
+    System.IntPtr module, WindowEvent handler, uint process, uint thread, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+private static extern bool UnhookWinEvent(System.IntPtr hook);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindowVisible(System.IntPtr hwnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool IsIconic(System.IntPtr hwnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetForegroundWindow(System.IntPtr hwnd);
+
+public static void Watch(System.Action<System.IntPtr> onShow) {
+    if (showHook != System.IntPtr.Zero) return;
+    callback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) => {
+        if (objectId == 0 && childId == 0 && hwnd != System.IntPtr.Zero && IsWindowVisible(hwnd))
+            onShow(hwnd);
+    };
+    callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(callback);
+    const uint EVENT_OBJECT_SHOW = 0x8002;
+    const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, System.IntPtr.Zero,
+        callback, 0, 0, WINEVENT_SKIPOWNPROCESS);
+    if (showHook == System.IntPtr.Zero) {
+        int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        callbackRoot.Free();
+        callback = null;
+        throw new System.ComponentModel.Win32Exception(error);
+    }
+}
+
+public static void StopWatching() {
+    if (showHook == System.IntPtr.Zero || !UnhookWinEvent(showHook)) return;
+    showHook = System.IntPtr.Zero;
+    callbackRoot.Free();
+    callback = null;
+}
 '@
-        }
+}
+
+function Request-PubgForeground {
+    param([IntPtr]$Handle)
+    try {
+        Initialize-PubgWindowEvents
+        if (-not [VRAMWatch.WindowFocus]::IsWindowVisible($Handle) -or
+            [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) { return }
         if ([VRAMWatch.WindowFocus]::IsIconic($Handle)) {
             [void][VRAMWatch.WindowFocus]::ShowWindowAsync($Handle, 9)
         }
-        $activated = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
-        Write-Diagnostic 'steam_restart' 'game_foreground_requested' @{ activated = $activated }
+        $requested = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
+        $activated = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
+        Write-Diagnostic 'steam_restart' 'game_foreground_requested' @{ requested = $requested; activated = $activated }
     } catch {
         Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
+    }
+}
+
+function Watch-PubgLaunchWindow {
+    try {
+        Initialize-PubgWindowEvents
+        [VRAMWatch.WindowFocus]::Watch([Action[IntPtr]]{
+            param([IntPtr]$Handle)
+            try {
+                if ($null -eq $state.LaunchUntil -or $state.ForegroundWindow -eq $Handle) { return }
+                $game = Get-Game -Refresh
+                if (-not $game -or $game.MainWindowHandle -ne $Handle) { return }
+                $state.ForegroundWindow = $Handle
+                Request-PubgForeground $Handle
+            } catch {
+                Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
+            }
+        })
+    } catch {
+        Write-Diagnostic 'steam_restart' 'window_event_hook_failed' @{ message = $_.Exception.Message } -Level warn
     }
 }
 
 function Start-PubgThroughSteam {
     $state.LaunchError = $true
     if (-not $state.RestartAttempt) { Write-Diagnostic 'steam_restart' 'launch_requested' @{ app_id = 578080 } }
+    $state.ForegroundWindow = $null
+    $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
+    Watch-PubgLaunchWindow
     try { Start-Process 'steam://rungameid/578080' }
     catch {
+        $state.LaunchUntil = $null
+        if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
         if (-not $state.RestartAttempt) {
             Write-Diagnostic 'steam_restart' 'launch_request_failed' @{ message = $_.Exception.Message } -Level error
         }
@@ -464,8 +536,6 @@ function Start-PubgThroughSteam {
     Complete-GameDiagnostic 'steam_launch_requested'
     $state.GameId = $null
     $state.GameStarted = $null
-    $state.ForegroundWindow = $null
-    $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
     Set-Status 'PUBG | Steam launch requested'
 }
 
@@ -821,6 +891,7 @@ function Invoke-SteamLifecycle {
         }
         if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
+            if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
             if ($state.RestartAttempt) {
                 Set-RestartStage 'game_window' 'Restart completed. PUBG game window detected' 'completed'
             } else {
@@ -829,6 +900,7 @@ function Invoke-SteamLifecycle {
             }
         } elseif ($clock.Elapsed.TotalSeconds -ge $state.LaunchUntil) {
             $state.LaunchUntil = $null
+            if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
             $state.LaunchError = $true
             $message = 'PUBG startup timed out after 180 seconds. Check Steam and retry manually.'
             if ($state.RestartAttempt) { Set-RestartStage 'game_window' $message 'failed' }
@@ -1522,6 +1594,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
                 $state.SteamWaitUntil = $null
                 $state.SteamReadyAt = $null
                 $state.LaunchUntil = $null
+                if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
                 $state.ClosingGame = $null
                 Set-RestartStage $state.RestartAttempt.Stage $_.Exception.Message 'failed'
             } else { Set-Status ('PUBG | Error: ' + $_.Exception.Message) }
@@ -1548,6 +1621,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             Set-Status 'PUBG | Steam 正在更新遊戲'
         } elseif ($steam.Running -eq 1) {
             $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
+            Watch-PubgLaunchWindow
         } else {
             Set-Status 'PUBG | Steam 狀態無法確認，請從 Steam 啟動遊戲'
         }
@@ -1557,6 +1631,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
 } finally {
     if ($state.RestartAttempt) { Set-RestartStage $state.RestartAttempt.Stage 'Assistant exited before restart completed' 'cancelled' }
     if ($timer) { $timer.Dispose() }
+    if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
     Close-GpuWorker
     if ($Observe -and $state.LiveSamples.Count) { Save-VramTrendImage }
     if ($state.TrendWindow -and -not $state.TrendWindow.IsDisposed) { $state.TrendWindow.Dispose() }
