@@ -49,6 +49,18 @@ if ($links.Count) {
         if ($shell.CreateShortcut($link).Arguments -match $pathPattern) { Remove-Item -LiteralPath $link -ErrorAction Stop }
     }
 }
+if ($directory) {
+    $expected = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'PUBG-VRAMWatch'))
+    if ($directory.FullName -ne $expected) { throw 'Unexpected installation path.' }
+    $logPath = Join-Path $expected 'Log'
+    $logDir = Get-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
+    if ($logDir) {
+        if (-not $logDir.PSIsContainer -or ($logDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected Log directory.'
+        }
+        [IO.Directory]::Delete($logPath, $true)
+    }
+}
 if (Test-Path -LiteralPath $installed -PathType Leaf) { Remove-Item -LiteralPath $installed -ErrorAction Stop }
 $installedIcon = Join-Path $folder 'VRAMWatch-GPU.ico'
 if (Test-Path -LiteralPath $installedIcon -PathType Leaf) { Remove-Item -LiteralPath $installedIcon -ErrorAction Stop }

@@ -335,7 +335,7 @@ $diagnosticLabels = @{
     exit_recheck_failed = '離場複查失敗，已取消重啟'
     monitor_error = '監控流程發生例外'
     diagnostic_start_failed = '無法開啟日誌'
-    platform_detected = '確認顯存平台'
+    platform_detected = '確認顯存平台'; stutter_marked = '卡頓標記'
     restart_status = 'Steam 重啟狀態'
     round_summary = '已記錄逐場顯存'; gpu_query_failed = '顯卡計數器讀取失敗'
     restart_cancelled = '取消重啟'; would_restart = '已達重啟條件（觀察模式）'
@@ -428,6 +428,29 @@ function Set-RestartStage {
     Set-Status $line
 }
 
+function Request-PubgForeground {
+    param([IntPtr]$Handle)
+    try {
+        if (-not ('VRAMWatch.WindowFocus' -as [type])) {
+            Add-Type -Namespace VRAMWatch -Name WindowFocus -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsIconic(System.IntPtr hwnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetForegroundWindow(System.IntPtr hwnd);
+'@
+        }
+        if ([VRAMWatch.WindowFocus]::IsIconic($Handle)) {
+            [void][VRAMWatch.WindowFocus]::ShowWindowAsync($Handle, 9)
+        }
+        $activated = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
+        Write-Diagnostic 'steam_restart' 'game_foreground_requested' @{ activated = $activated }
+    } catch {
+        Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
+    }
+}
+
 function Start-PubgThroughSteam {
     $state.LaunchError = $true
     if (-not $state.RestartAttempt) { Write-Diagnostic 'steam_restart' 'launch_requested' @{ app_id = 578080 } }
@@ -443,6 +466,7 @@ function Start-PubgThroughSteam {
     Complete-GameDiagnostic 'steam_launch_requested'
     $state.GameId = $null
     $state.GameStarted = $null
+    $state.ForegroundWindow = $null
     $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
     Set-Status 'PUBG | Steam launch requested'
 }
@@ -461,7 +485,13 @@ function Get-AsyncAdapterMemory {
             if ($sameRequest -and $work.Pipeline.HadErrors) { throw $work.Pipeline.Streams.Error[0] }
             if ($sameRequest) { return $result }
         } catch {
-            if ($sameRequest) { throw }
+            if ($sameRequest) {
+                if ($work.Pipeline.Streams.Error.Count) { throw $work.Pipeline.Streams.Error[0] }
+                if ($_.Exception.InnerException -and $_.Exception.InnerException.ErrorRecord) {
+                    throw $_.Exception.InnerException.ErrorRecord
+                }
+                throw
+            }
         } finally { $work.Pipeline.Dispose() }
     }
     if (-not $state.GpuRunspace) {
@@ -526,7 +556,9 @@ function Read-RoundMemory {
     } catch {
         $state.GpuPending = $false
         $state.LastMemorySample = $null
-        $timedOut = $_.FullyQualifiedErrorId -like 'HRESULT 0x40004,*'
+        $timedOut = $_.FullyQualifiedErrorId -like 'HRESULT 0x40004*' -or
+            $_.CategoryInfo.Category -eq 'OperationTimeout' -or $_.Exception.Message -match '已逾時|timed? out'
+        $retryingExit = $null -ne $Round.ExitAt -and -not $Round.ExitReadRetried -and $null -eq $state.ArmedAt
         $isExit = $null -ne $Round.ExitAt
         $isEntry = $Round.Attempts -eq 1
         if ($timedOut -and -not $isExit -and (-not $isEntry -or -not $Round.EntryReadRetried)) { return }
@@ -537,9 +569,10 @@ function Read-RoundMemory {
         elseif ($isEntry -and -not $Round.EntryReadRetried) { '稍後重試一次' }
         elseif ($isEntry) { '進場顯存未取得，繼續場內監控' }
         else { '略過這筆讀值並繼續觀察' }
-        $level = if ($timedOut -and -not $isExit) { 'warn' } else { 'error' }
+        $level = if ($retryingExit -or ($timedOut -and -not $isExit)) { 'warn' } else { 'error' }
+        $detail = if ($timedOut) { 'Windows 顯存計數器逾時' } else { $_.Exception.Message.Trim() }
         Write-Diagnostic 'vram' 'gpu_query_failed' @{
-            message = '第 {0} 場{1}，{2}。處置：{3}' -f $Round.Number, $stage, $_.Exception.Message.Trim(), $action
+            message = '第 {0} 場{1}，{2}。處置：{3}' -f $Round.Number, $stage, $detail, $action
             error_id = $_.FullyQualifiedErrorId
             line = $_.InvocationInfo.ScriptLineNumber
         } -Level $level
@@ -649,6 +682,12 @@ function Show-VramTrend {
         $chart = [Windows.Forms.DataVisualization.Charting.Chart]::new()
         $chart.Dock = 'Fill'
         $form.Controls.Add($chart)
+        $saveButton = [Windows.Forms.Button]::new()
+        $saveButton.Text = '儲存圖表（PNG）'
+        $saveButton.Dock = 'Bottom'
+        $saveButton.Height = 34
+        $form.Controls.Add($saveButton)
+        $saveButton.add_Click({ Save-VramTrendImage })
         $area = [Windows.Forms.DataVisualization.Charting.ChartArea]::new('VRAM')
         $chart.ChartAreas.Add($area)
         $area.AxisX.Title = '場次'
@@ -672,15 +711,15 @@ function Show-VramTrend {
 }
 
 function Save-VramTrendImage {
-    if (-not $Observe -or $state.LiveSamples.Count -eq 0) { return }
+    if (-not ($state.LiveSamples.Count -or $state.Trend.Count)) { Set-Status 'PUBG | 尚無圖表資料'; return }
     try {
         Show-VramTrend -Hidden
         [void][IO.Directory]::CreateDirectory($observationRoot)
         $path = Join-Path $observationRoot ('Trend-{0:yyyyMMdd-HHmmssfff}-{1}.png' -f (Get-Date), $PID)
         $chart = $state.TrendChart
-        $chart.Dock = 'None'
-        $chart.Size = [Drawing.Size]::new(1600, 850)
+        if (-not $state.TrendWindow.Visible) { $chart.Size = [Drawing.Size]::new(1600, 850) }
         $chart.SaveImage($path, [Windows.Forms.DataVisualization.Charting.ChartImageFormat]::Png)
+        Set-Status 'PUBG | 圖表已儲存'
         Write-Diagnostic 'vram' 'trend_saved' @{ message = '顯存圖表已儲存'; path = $path }
     } catch {
         Write-Diagnostic 'vram' 'trend_save_failed' @{ message = $_.Exception.Message } -Level error
@@ -822,7 +861,12 @@ function Invoke-SteamLifecycle {
     if ($clock.Elapsed.TotalSeconds -lt $state.QuietUntil) { return $true }
     if ($null -ne $state.LaunchUntil) {
         $launchSteam = Get-SteamPubgState
-        if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and (Get-Game)) {
+        $launchGame = Get-Game
+        if ($launchGame -and $state.ForegroundWindow -ne $launchGame.MainWindowHandle) {
+            $state.ForegroundWindow = $launchGame.MainWindowHandle
+            Request-PubgForeground $state.ForegroundWindow
+        }
+        if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
             if ($state.RestartAttempt) {
                 Set-RestartStage 'game_window' 'Restart completed. PUBG game window detected' 'completed'
@@ -1116,7 +1160,7 @@ function Invoke-RoundExit {
 
 $settingsKey = 'HKEY_CURRENT_USER\Software\PUBG-VRAM-Guardian'
 $observationRoot = if ($Portable) { Join-Path $PSScriptRoot 'Data' }
-else { Join-Path $env:LOCALAPPDATA 'PUBG-Telemetry\Guardian' }
+else { Join-Path $env:LOCALAPPDATA 'PUBG-VRAMWatch\Log' }
 $portableThresholdPath = Join-Path $observationRoot 'restart-threshold.txt'
 $restartGiB = $null
 try {
@@ -1144,7 +1188,7 @@ $state = @{
     ArmedAt = $null; RestartGiB = $restartGiB
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
-    LaunchUntil = $null; ClosingGame = $null
+    LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null; Platform = $null
@@ -1480,17 +1524,18 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $markItem = $diagMenu.DropDownItems.Add('標記卡頓')
     $markItem.add_Click({
         $sample = $state.LastMemorySample
-        if (-not $sample -or -not $state.ObservationWriter) {
-            Set-Status 'PUBG | No current GPU sample to mark'
+        if (-not $sample -or (-not $Observe -and -not $state.ObservationWriter)) {
+            Set-Status 'PUBG | 請先開啟診斷日誌並取得顯存樣本'
             return
         }
-        $data = @{
-            label = 'stutter'
-            sample_age_ms = $clock.ElapsedMilliseconds - $sample.sample_ms
-            gpu_sample = $sample
+        $ageSeconds = ($clock.ElapsedMilliseconds - $sample.sample_ms) / 1000
+        Write-Diagnostic 'vram' 'stutter_marked' @{
+            message = '手動標記卡頓。最近一筆採樣距今 {0:F0} 秒' -f $ageSeconds
+            round = $sample.round
+            dedicated_bytes = $sample.dedicated_bytes
+            shared_bytes = $sample.shared_bytes
         }
-        Write-Diagnostic 'vram' 'marker' $data
-        Set-Status 'PUBG | Stutter marked'
+        Set-Status 'PUBG | 已標記卡頓'
     })
     $logsItem = $diagMenu.DropDownItems.Add('開啟日誌資料夾')
     $logsItem.add_Click({
@@ -1543,7 +1588,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         } finally {
             $timer.Interval = 2000
             if (($null -ne $state.SteamWaitUntil -and $null -ne $state.SteamReadyAt) -or $state.ClosingGame) { $timer.Interval = 250 }
-            elseif ($null -ne $state.ArmedAt -or $state.GpuPending) { $timer.Interval = 1000 }
+            elseif ($null -ne $state.LaunchUntil -or $null -ne $state.ArmedAt -or $state.GpuPending) { $timer.Interval = 1000 }
             $timer.Start()
         }
     })
@@ -1573,7 +1618,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     if ($state.RestartAttempt) { Set-RestartStage $state.RestartAttempt.Stage 'Assistant exited before restart completed' 'cancelled' }
     if ($timer) { $timer.Dispose() }
     Close-GpuWorker
-    Save-VramTrendImage
+    if ($Observe -and $state.LiveSamples.Count) { Save-VramTrendImage }
     if ($state.TrendWindow -and -not $state.TrendWindow.IsDisposed) { $state.TrendWindow.Dispose() }
     if ($tray) { $tray.Visible = $false; $tray.Dispose() }
     if ($customTrayIcon) { $customTrayIcon.Dispose() }
