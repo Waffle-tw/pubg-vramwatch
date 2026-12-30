@@ -101,18 +101,18 @@ Invoke-InGame $game $match 59999
 Assert-Equal $sampleCalls 0 'The first sample must wait 60 seconds'
 foreach ($tick in 60000, 75000, 90000, 105000, 120000, 150000) { Invoke-InGame $game $match $tick }
 Assert-Equal $sampleCalls 5 'A long round must stop after five reads'
-Assert-Equal $state.Round.SampleUsed 3GB 'Save the arithmetic mean'
-Assert-Equal $chartPoints 1 'Only one chart point per round'
+Assert-Equal $state.Round.SampleUsed 3GB 'Use a measured middle value'
+Assert-Equal $chartPoints 1 'Only one chart group per round'
 $newMatch = $match.AddMinutes(5)
 foreach ($tick in 300000, 360000, 375000, 390000) { Invoke-InGame $game $newMatch $tick }
 Save-RoundSummary $state.Round
 Assert-Equal $state.Round.SampleUsed 7GB 'Three readings are enough to save a round'
-Assert-Equal $chartPoints 2 'Closing a round with three samples adds one point'
+Assert-Equal $chartPoints 2 'Closing a round with three samples adds one group'
 $shortMatch = $match.AddMinutes(8)
 foreach ($tick in 480000, 540000, 555000) { Invoke-InGame $game $shortMatch $tick }
 Save-RoundSummary $state.Round
 Assert-True ($null -eq $state.Round.SampleUsed) 'Two readings must be excluded'
-Assert-Equal $chartPoints 2 'An incomplete round must not add a point'
+Assert-Equal $chartPoints 2 'An incomplete round must not add a group'
 $stableMatch = $match.AddMinutes(10)
 $sampleCalls = 0
 function Read-RoundMemory {
@@ -121,7 +121,7 @@ function Read-RoundMemory {
 }
 foreach ($tick in 600000, 660000, 675000, 690000, 705000) { Invoke-InGame $game $stableMatch $tick }
 Assert-Equal $sampleCalls 3 'Stop once the readings stabilize'
-Assert-Equal $state.Round.SampleUsed (9GB + 32MB) 'Save the stable average'
+Assert-Equal $state.Round.SampleUsed (9GB + 32MB) 'Use the stable group median'
 $failedMatch = $match.AddMinutes(15)
 $sampleCalls = 0
 function Read-RoundMemory { $script:sampleCalls++ }
@@ -129,4 +129,15 @@ foreach ($tick in 900000, 960000, 1004999) { Invoke-InGame $game $failedMatch $t
 Assert-Equal $sampleCalls 1 'A failed read must delay the next read by 45 seconds'
 Invoke-InGame $game $failedMatch 1005000
 Assert-Equal $sampleCalls 2 'Sampling may resume after the delay'
+$four = @{
+    Number = 99; Attempts = 5
+    Samples = @(
+        [pscustomobject]@{ DedicatedUsage = 7GB }
+        [pscustomobject]@{ DedicatedUsage = 8GB }
+        [pscustomobject]@{ DedicatedUsage = 11GB }
+        [pscustomobject]@{ DedicatedUsage = 12GB }
+    )
+}
+Save-RoundSummary $four
+Assert-Equal $four.SampleUsed 8GB 'An even group uses the lower middle reading without averaging'
 Write-Host 'VRAMWatch validation passed.'
