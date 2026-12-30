@@ -1134,6 +1134,16 @@ try {
     $context = New-Object System.Windows.Forms.ApplicationContext
     $tray = New-Object System.Windows.Forms.NotifyIcon
     $tray.Icon = [System.Drawing.SystemIcons]::Application
+    $customTrayIcon = $null
+    $trayIconPath = Join-Path $PSScriptRoot 'VRAMWatch-GPU.ico'
+    if ([IO.File]::Exists($trayIconPath)) {
+        try {
+            $customTrayIcon = [Drawing.Icon]::new($trayIconPath)
+            $tray.Icon = $customTrayIcon
+        } catch {
+            Write-Warning ('Could not load the tray icon: ' + $_.Exception.Message)
+        }
+    }
     $menu = New-Object System.Windows.Forms.ContextMenuStrip
     $statusItem = $menu.Items.Add('Starting...')
     $statusItem.Enabled = $false
@@ -1312,6 +1322,7 @@ try {
     Save-VramTrendImage
     if ($state.TrendWindow -and -not $state.TrendWindow.IsDisposed) { $state.TrendWindow.Dispose() }
     if ($tray) { $tray.Visible = $false; $tray.Dispose() }
+    if ($customTrayIcon) { $customTrayIcon.Dispose() }
     if ($menu) { $menu.Dispose() }
     if ($context) { $context.Dispose() }
     if ($state.Round -and -not $state.Round.SummarySaved) { Save-RoundSummary $state.Round $null }

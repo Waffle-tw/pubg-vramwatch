@@ -50,6 +50,8 @@ if ($links.Count) {
     }
 }
 if (Test-Path -LiteralPath $installed -PathType Leaf) { Remove-Item -LiteralPath $installed -ErrorAction Stop }
+$installedIcon = Join-Path $folder 'VRAMWatch-GPU.ico'
+if (Test-Path -LiteralPath $installedIcon -PathType Leaf) { Remove-Item -LiteralPath $installedIcon -ErrorAction Stop }
 if ($directory -and -not (Get-ChildItem -LiteralPath $folder -Force | Select-Object -First 1)) {
     [IO.Directory]::Delete($folder)
 }
