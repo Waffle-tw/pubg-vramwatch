@@ -669,13 +669,13 @@ function Read-RoundMemory {
         $state.LastMemorySample = $null
         $timedOut = $_.FullyQualifiedErrorId -like 'HRESULT 0x40004*' -or
             $_.CategoryInfo.Category -eq 'OperationTimeout' -or $_.Exception.Message -match '已逾時|timed? out'
-        $level = if ($timedOut) { 'warn' } else { 'error' }
-        $detail = if ($timedOut) { 'Windows 顯存計數器逾時' } else { $_.Exception.Message.Trim() }
+        if ($timedOut) { return }
+        $detail = $_.Exception.Message.Trim()
         Write-Diagnostic 'vram' 'gpu_query_failed' @{
             message = '第 {0} 場顯存採樣失敗。{1}，已略過此次讀值' -f $Round.Number, $detail
             error_id = $_.FullyQualifiedErrorId
             line = $_.InvocationInfo.ScriptLineNumber
-        } -Level $level
+        } -Level error
         Set-Status 'PUBG | 無法確認顯卡讀值'
     }
 }
@@ -1040,11 +1040,6 @@ function Invoke-InGame {
     }
     $delay = if ($memory) { 15000 } else { 45000 }
     $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
-    if (-not $memory) {
-        Write-Diagnostic 'vram' 'sample_deferred' @{
-            message = '顯存讀取失敗，下一筆至少延後 45 秒'; round = $round.Number
-        }
-    }
 }
 
 function Invoke-RoundExit {
