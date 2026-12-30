@@ -73,19 +73,38 @@ function Get-Game { throw 'Game close path reached unexpectedly' }
 $match = [datetime]::UtcNow
 $game = [pscustomobject]@{ Id = 1 }
 $state = @{
-    Round = @{ Match = $match; Number = 1; Completed = $false; FirstInGame = 9GB; Peak = 11GB }
+    Round = @{ Match = $match; Number = 1; Completed = $false; SampleUsed = 11GB }
     ArmedAt = $null; RestartGiB = 10.5; GpuPending = $true
 }
 foreach ($Observe in $true, $false) {
     $state.GpuPending = $true
     Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 1
-    Assert-Equal $state.ArmedAt 1 'Either launch mode should arm from the in-game peak'
+    Assert-Equal $state.ArmedAt 1 'Either launch mode should arm from the in-game sample'
     Assert-True (-not $state.GpuPending) 'Exit should discard the pending sample'
     Invoke-RoundExit -Game $game -Started $match -Phase 'In game' -Match $match.AddMinutes(1) -NowMs 2
     Assert-True ($null -eq $state.ArmedAt) 'A new match cancels the pending restart'
 }
-$state.Round.FirstInGame = $null
+$state.Round.SampleUsed = $null
 Invoke-RoundExit -Game $game -Started $match -Phase 'Exit logged' -Match $match -NowMs 3
 Assert-True $state.Round.Completed 'Missing sample should finish evaluation'
 Assert-True ($null -eq $state.ArmedAt) 'Missing sample must not arm a restart'
+$state = @{ MatchCount = 0; Round = $null; LogTail = @{}; GpuPending = $false }
+$sampleCalls = 0
+function Read-RoundMemory {
+    $script:sampleCalls++
+    [pscustomobject]@{ DedicatedUsage = 9GB }
+}
+Invoke-InGame $game $match 0
+Invoke-InGame $game $match 59999
+Assert-Equal $sampleCalls 0 'The first sample must wait 60 seconds'
+Invoke-InGame $game $match 60000
+Invoke-InGame $game $match 120000
+Assert-Equal $sampleCalls 1 'Only one sample per round'
+Assert-Equal $state.Round.SampleUsed 9GB 'Keep the round sample'
+function Read-RoundMemory { $script:sampleCalls++ }
+Invoke-InGame $game $match.AddMinutes(5) 300000
+Invoke-InGame $game $match.AddMinutes(5) 360000
+Invoke-InGame $game $match.AddMinutes(5) 420000
+Assert-Equal $sampleCalls 2 'An unavailable read must not be retried'
+Assert-True ($null -eq $state.Round.SampleUsed) 'A failed read must stay missing'
 Write-Host 'VRAMWatch validation passed.'

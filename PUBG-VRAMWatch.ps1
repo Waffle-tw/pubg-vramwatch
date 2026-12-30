@@ -669,15 +669,10 @@ function Read-RoundMemory {
         $state.LastMemorySample = $null
         $timedOut = $_.FullyQualifiedErrorId -like 'HRESULT 0x40004*' -or
             $_.CategoryInfo.Category -eq 'OperationTimeout' -or $_.Exception.Message -match '已逾時|timed? out'
-        $isEntry = $Round.Attempts -eq 1
-        if ($timedOut -and (-not $isEntry -or -not $Round.EntryReadRetried)) { return }
-        $stage = if ($isEntry) { '進場採樣' } else { '場內採樣' }
-        $action = if ($isEntry -and -not $Round.EntryReadRetried) { '稍後重試一次' }
-        else { '略過這筆讀值並繼續觀察' }
         $level = if ($timedOut) { 'warn' } else { 'error' }
         $detail = if ($timedOut) { 'Windows 顯存計數器逾時' } else { $_.Exception.Message.Trim() }
         Write-Diagnostic 'vram' 'gpu_query_failed' @{
-            message = '第 {0} 場{1}，{2}。處置：{3}' -f $Round.Number, $stage, $detail, $action
+            message = '第 {0} 場顯存採樣失敗。{1}，已略過本場讀值' -f $Round.Number, $detail
             error_id = $_.FullyQualifiedErrorId
             line = $_.InvocationInfo.ScriptLineNumber
         } -Level $level
@@ -685,70 +680,17 @@ function Read-RoundMemory {
     }
 }
 
-function Test-InGamePlateau {
-    param([string]$Adapter, [long]$Used)
-    $history = @($state.Trend | Where-Object { $_.Adapter -eq $Adapter -and $null -ne $_.LastInGame } | Select-Object -Last 3)
-    if ($history.Count -lt 3) { return $false }
-    $earlyGrowth = $history[1].LastInGame - $history[0].LastInGame
-    $recentGrowth = $history[2].LastInGame - $history[1].LastInGame
-    return $earlyGrowth -ge 192MB -and [Math]::Abs($recentGrowth) -le 96MB -and $Used -ge ($history[2].LastInGame - 192MB)
-}
-
-function Get-PlatformSummary {
-    param($Samples, [int]$RoundNumber, [string]$Adapter)
-    $values = @($Samples | ForEach-Object { [long]$_.DedicatedUsage } | Sort-Object)
-    $trimmed = $values[1..($values.Count - 2)]
-    $low = $trimmed[0]
-    $high = $trimmed[-1]
-    $first = ($Samples | Select-Object -First 4 | Measure-Object -Property DedicatedUsage -Average).Average
-    $last = ($Samples | Select-Object -Last 4 | Measure-Object -Property DedicatedUsage -Average).Average
-    if ($high - $low -gt 192MB -or [Math]::Abs($last - $first) -gt 96MB) { return }
-    $shared = @($Samples | ForEach-Object { $_.SharedUsage })
-    $sharedRise = $false
-    if ($shared.Count -eq $Samples.Count -and $null -notin $shared) {
-        $early = ($shared[0..3] | Measure-Object -Average).Average
-        $middle = ($shared[4..7] | Measure-Object -Average).Average
-        $late = ($shared[8..11] | Measure-Object -Average).Average
-        $sharedRise = $early -le $middle -and $middle -le $late -and ($late - $early) -ge 64MB
-    }
-    return @{
-        Round = $RoundNumber; Adapter = $Adapter; Low = $low; High = $high
-        Average = ($trimmed | Measure-Object -Average).Average; SharedRise = $sharedRise
-    }
-}
-
 function Save-RoundSummary {
     param([hashtable]$Round)
     if ($Round.SummarySaved) { return }
     $Round.SummarySaved = $true
-    $last = $Round.Previous
-    $peak = if ($null -ne $Round.FirstInGame) { $Round.Peak } else { $null }
-    $point = [pscustomobject]@{
-        Round = $Round.Number; Mode = $Round.Mode; Adapter = $Round.Adapter; LastInGame = $last
-    }
-    $state.Trend.Add($point)
-    if ($state.Trend.Count -gt 120) { $state.Trend.RemoveAt(0) }
-    $entryText = if ($null -ne $Round.Entry) { '{0:F2} GiB' -f ($Round.Entry / 1GB) } else { '未取得' }
-    if ($null -eq $Round.Entry -and $null -ne $Round.FirstInGame) {
-        $entryText += '（首筆場內讀值 {0:F2} GiB）' -f ($Round.FirstInGame / 1GB)
-    }
-    $exitText = if ($null -ne $last) { '{0:F2} GiB' -f ($last / 1GB) } else { '未取得' }
-    $peakText = if ($null -ne $peak) { '{0:F2} GiB' -f ($peak / 1GB) } else { '未取得' }
+    $sample = if ($null -ne $Round.SampleUsed) { '{0:F2} GiB' -f ($Round.SampleUsed / 1GB) }
+    elseif ($Round.SampleComplete) { '讀取失敗' }
+    else { '採樣前已結束' }
     Write-Diagnostic 'vram' 'round_summary' @{
-        message = '第 {0} 場，進場 {1}，末筆場內 {2}，採樣峰值 {3}' -f $Round.Number, $entryText, $exitText, $peakText
+        message = '第 {0} 場，場內顯存 {1}' -f $Round.Number, $sample
         mode = $Round.Mode
     }
-}
-
-function Get-SuggestedThreshold {
-    if (-not $state.Platform) { return }
-    $confirmations = @($state.Trend | Where-Object {
-        $null -ne $_.LastInGame -and $_.Round -ge $state.Platform.Round -and $_.Adapter -eq $state.Platform.Adapter -and
-        $_.LastInGame -ge ($state.Platform.Low - 192MB) -and $_.LastInGame -le ($state.Platform.High + 192MB)
-    })
-    if ($confirmations.Count -lt 2) { return }
-    $floor = ($confirmations | Measure-Object -Property Lobby -Minimum).Minimum / 1GB
-    return [Math]::Floor($floor * 100) / 100
 }
 
 function Set-RestartLimit {
@@ -815,7 +757,7 @@ function Show-VramTrend {
 }
 
 function Save-VramTrendImage {
-    if (-not ($state.LiveSamples.Count -or $state.Trend.Count)) { Set-Status 'PUBG | 尚無圖表資料'; return }
+    if (-not $state.LiveSamples.Count) { Set-Status 'PUBG | 尚無圖表資料'; return }
     try {
         Show-VramTrend -Hidden
         [void][IO.Directory]::CreateDirectory($observationRoot)
@@ -833,10 +775,9 @@ function Save-VramTrendImage {
 
 function Add-LiveVramSample {
     param($Round, $Memory, [string]$Phase)
-    $state.SampleNumber++
     if ($state.LiveSamples.Count -ge 4096) { $state.LiveSamples.RemoveAt(0) }
     $state.LiveSamples.Add([pscustomobject]@{
-        Number = $state.SampleNumber; Round = $Round.Number
+        Round = $Round.Number
         Phase = $Phase; Used = $Memory.DedicatedUsage; Time = Get-Date
     })
     Write-Diagnostic 'vram' 'vram_sample' @{
@@ -852,19 +793,20 @@ function Update-VramTrend {
     try {
         $area = $chart.ChartAreas[0]
         $series = $chart.Series[0]
-        $area.AxisX.Title = '採樣序號'
+        $area.AxisX.Title = '場次'
         if ($state.LiveSamples.Count) {
-            $first = $state.LiveSamples[0].Number
+            $first = $state.LiveSamples[0].Round
             while ($series.Points.Count -and $series.Points[0].XValue -lt $first) { $series.Points.RemoveAt(0) }
             $last = if ($series.Points.Count) { $series.Points[$series.Points.Count - 1].XValue } else { $first - 1 }
-            $start = [int][Math]::Max(0, $last - $first + 1)
+            $start = $state.LiveSamples.Count
+            while ($start -gt 0 -and $state.LiveSamples[$start - 1].Round -gt $last) { $start-- }
             for ($i = $start; $i -lt $state.LiveSamples.Count; $i++) {
                 $sample = $state.LiveSamples[$i]
-                $n = $series.Points.AddXY([double]$sample.Number, [double]($sample.Used / 1GB))
+                $n = $series.Points.AddXY([double]$sample.Round, [double]($sample.Used / 1GB))
                 $series.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2}｜{3:F2} GiB' -f $sample.Time, $sample.Round, $sample.Phase, ($sample.Used / 1GB)
             }
         }
-        $title = if ($series.Points.Count) { '顯存即時趨勢｜場內採樣' } else { '等待進場與首次顯存採樣' }
+        $title = if ($series.Points.Count) { '每場專用顯存｜進場約 60 秒' } else { '等待進場與首次顯存採樣' }
         if (-not $chart.Titles.Count) { [void]$chart.Titles.Add($title) }
         elseif ($chart.Titles[0].Text -ne $title) { $chart.Titles[0].Text = $title }
     } catch {
@@ -996,10 +938,7 @@ function Invoke-Monitor {
         Write-Diagnostic 'play_state' 'session_start' @{ game_pid = $game.Id; threshold_gib = $state.RestartGiB }
     }
     if ($newGame) {
-        $state.MatchCount = 0
         $state.Round = $null
-        $state.Platform = $null
-        $state.Trend.Clear()
         Update-VramTrend
         $state.LastMemorySample = $null
         $state.ArmedAt = $null
@@ -1054,66 +993,21 @@ function Invoke-InGame {
         }
         $state.MatchCount++
         $state.ArmedAt = $null
+        $state.LastMemorySample = $null
         $state.Round = @{
-            Match = $match; Number = $state.MatchCount; Mode = $state.LogTail.ModeAlias; Adapter = $null
-            NextAt = $nowMs + 3000; Attempts = 0; EntryReadRetried = $false
-            Entry = $null; FirstInGame = $null; Previous = $null; Peak = 0L; HadRise = $false
-            Probe = $null; ProbeStarted = $false; Completed = $false
+            Match = $match; Number = $state.MatchCount; Mode = $state.LogTail.ModeAlias
+            NextAt = $nowMs + 60000; SampleComplete = $false; SampleUsed = $null; Completed = $false
         }
     }
     $round = $state.Round
-    if ($nowMs -lt $round.NextAt) { return }
-    $round.Attempts++
+    if ($round.SampleComplete -or $nowMs -lt $round.NextAt) { return }
     $memory = Read-RoundMemory $game.Id $round
-    if ($state.GpuPending) { $round.Attempts--; return }
-    $nowMs = $clock.ElapsedMilliseconds
-    $round.NextAt = $nowMs + 30000
-    if (-not $memory) {
-        $round.Probe = $null
-        if ($round.Attempts -eq 1 -and -not $round.EntryReadRetried) {
-            $round.EntryReadRetried = $true
-            $round.Attempts--
-            $round.NextAt = $clock.ElapsedMilliseconds + 3000
-        }
-        return
-    }
-    if ($round.Attempts -eq 1 -and -not $round.EntryReadRetried) {
-        $round.Entry = [long]$memory.DedicatedUsage
-    }
-    if ($null -eq $round.FirstInGame) { $round.FirstInGame = [long]$memory.DedicatedUsage }
-    Add-LiveVramSample $round $memory '對局中'
-    $used = [long]$memory.DedicatedUsage
-    $round.Peak = [Math]::Max([long]$round.Peak, $used)
-    $change = if ($null -ne $round.Previous) { $used - $round.Previous } else { 0L }
-    $withinPlateau = $null -ne $round.Previous -and [Math]::Abs($change) -le 96MB
-    if (-not $state.Platform -and -not $round.ProbeStarted -and
-        (($round.HadRise -and $withinPlateau) -or (Test-InGamePlateau $memory.Name $used))) {
-        $round.ProbeStarted = $true
-        $round.Probe = [Collections.Generic.List[object]]::new()
-        Write-Diagnostic 'vram' 'platform_probe_started' @{ round = $round.Number; dedicated_bytes = $used }
-    }
-    if ($change -ge 192MB) { $round.HadRise = $true }
-    $round.Previous = $used
-    if ($round.ProbeStarted -and $null -ne $round.Probe) {
-        $round.Probe.Add($memory)
-        if ($round.Probe.Count -ge 12) {
-            $state.Platform = Get-PlatformSummary $round.Probe $round.Number $round.Adapter
-            if ($state.Platform) {
-                Write-Diagnostic 'vram' 'platform_detected' $state.Platform
-                Update-VramTrend
-                Set-Status ('PUBG | 第 {0} 場平台 {1:F2}–{2:F2} GiB' -f $round.Number,
-                    ($state.Platform.Low / 1GB), ($state.Platform.High / 1GB))
-            }
-            if (-not $state.Platform) {
-                Write-Diagnostic 'vram' 'platform_probe_completed' @{ round = $round.Number; result = 'not_stable' }
-            }
-            $round.Probe = $null
-            return
-        }
-        $round.NextAt = $nowMs + 5000
-    }
-    Set-Status ('PUBG | 第 {0} 場 | 專用 {1:F2} GiB' -f $round.Number, ($used / 1GB))
-    return
+    if ($state.GpuPending) { return }
+    $round.SampleComplete = $true
+    if (-not $memory) { return }
+    $round.SampleUsed = [long]$memory.DedicatedUsage
+    Add-LiveVramSample $round $memory '進場約 60 秒'
+    Set-Status ('PUBG | 第 {0} 場 | 專用 {1:F2} GiB' -f $round.Number, ($round.SampleUsed / 1GB))
 }
 
 function Invoke-RoundExit {
@@ -1130,9 +1024,8 @@ function Invoke-RoundExit {
         return
     }
     $state.GpuPending = $false
-    $round.Probe = $null
     Save-RoundSummary $round
-    if ($null -eq $round.FirstInGame) {
+    if ($null -eq $round.SampleUsed) {
         $round.Completed = $true
         $state.ArmedAt = $null
         Write-Diagnostic 'close_gate' 'restart_skipped' @{ reason = 'no_in_game_sample'; round = $round.Number }
@@ -1141,7 +1034,7 @@ function Invoke-RoundExit {
     }
     if ($null -ne $state.ArmedAt -and $nowMs - $state.ArmedAt -lt 5000) { return }
 
-    $used = [long]$round.Peak
+    $used = [long]$round.SampleUsed
     $threshold = $state.RestartGiB
     if ($null -eq $threshold -or $used -lt ($threshold * 1GB)) {
         if ($null -ne $threshold) {
@@ -1149,13 +1042,13 @@ function Invoke-RoundExit {
         }
         $round.Completed = $true
         $state.ArmedAt = $null
-        Set-Status ('PUBG | 離場 | 場內峰值 {0:F2} GiB' -f ($used / 1GB))
+        Set-Status ('PUBG | 離場 | 場內採樣 {0:F2} GiB' -f ($used / 1GB))
         return
     }
     if ($null -eq $state.ArmedAt) {
         $state.ArmedAt = $nowMs
         Write-Diagnostic 'close_gate' 'exit_recheck_started' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold; delay_ms = 5000 }
-        Set-Status 'PUBG | 場內峰值超標，等待離場複查'
+        Set-Status 'PUBG | 場內採樣超標，等待離場複查'
         return
     }
 
@@ -1237,9 +1130,8 @@ $state = @{
     LaunchWindowGame = $null; LaunchWindowHookActive = $false
     FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
-    MatchCount = 0; Round = $null; Platform = $null
-    LiveSamples = [Collections.Generic.List[object]]::new(); SampleNumber = 0
-    Trend = [Collections.Generic.List[object]]::new()
+    MatchCount = 0; Round = $null
+    LiveSamples = [Collections.Generic.List[object]]::new()
 }
 if ($Check) {
     $game = Get-Game
@@ -1509,14 +1401,12 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $thresholdItem = $menu.Items.Add('設定重啟門檻')
     $editThreshold = $thresholdItem.DropDownItems.Add('輸入專用顯存門檻（GiB）')
     $offOption = $thresholdItem.DropDownItems.Add('停用自動重啟')
-    $adoptOption = $thresholdItem.DropDownItems.Add('採用建議門檻')
     $editThreshold.add_Click({
         try {
             Add-Type -AssemblyName Microsoft.VisualBasic
-            $initial = if ($null -ne $state.RestartGiB) { $state.RestartGiB }
-            else { Get-SuggestedThreshold }
+            $initial = $state.RestartGiB
             $inputValue = [Microsoft.VisualBasic.Interaction]::InputBox(
-                '目前使用量達到這個 GiB 數字，且確認離場後才允許重啟。', '顯存監控重啟助手｜重啟門檻', [string]$initial)
+                '場內採樣達到這個 GiB 數字，且確認離場後才允許重啟。', '顯存監控重啟助手｜重啟門檻', [string]$initial)
             if (-not $inputValue) { return }
             $value = 0.0
             if (-not [double]::TryParse($inputValue, [Globalization.NumberStyles]::Float,
@@ -1532,14 +1422,6 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $offOption.add_Click({
         try { Set-RestartLimit $null }
         catch {
-            Write-MenuError $_
-        }
-    })
-    $adoptOption.add_Click({
-        try {
-            $suggested = Get-SuggestedThreshold
-            if ($null -ne $suggested) { Set-RestartLimit $suggested }
-        } catch {
             Write-MenuError $_
         }
     })
@@ -1571,10 +1453,6 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
         $thresholdItem.Text = if ($null -ne $state.RestartGiB) { '重啟門檻：{0:g} GiB' -f $state.RestartGiB }
         else { '重啟門檻：停用' }
-        $suggested = Get-SuggestedThreshold
-        $adoptOption.Enabled = $null -ne $suggested
-        $adoptOption.Text = if ($adoptOption.Enabled) { '採用建議門檻（{0:F2} GiB）' -f $suggested }
-        else { '採用建議門檻（等待大廳樣本）' }
     })
     $diagMenu = $menu.Items.Add('診斷工具')
     $markItem = $diagMenu.DropDownItems.Add('標記卡頓')
