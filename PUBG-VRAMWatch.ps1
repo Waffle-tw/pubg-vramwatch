@@ -672,7 +672,7 @@ function Read-RoundMemory {
         $level = if ($timedOut) { 'warn' } else { 'error' }
         $detail = if ($timedOut) { 'Windows 顯存計數器逾時' } else { $_.Exception.Message.Trim() }
         Write-Diagnostic 'vram' 'gpu_query_failed' @{
-            message = '第 {0} 場顯存採樣失敗。{1}，已略過本場讀值' -f $Round.Number, $detail
+            message = '第 {0} 場顯存採樣失敗。{1}，已略過此次讀值' -f $Round.Number, $detail
             error_id = $_.FullyQualifiedErrorId
             line = $_.InvocationInfo.ScriptLineNumber
         } -Level $level
@@ -684,12 +684,29 @@ function Save-RoundSummary {
     param([hashtable]$Round)
     if ($Round.SummarySaved) { return }
     $Round.SummarySaved = $true
-    $sample = if ($null -ne $Round.SampleUsed) { '{0:F2} GiB' -f ($Round.SampleUsed / 1GB) }
-    elseif ($Round.SampleComplete) { '讀取失敗' }
-    else { '採樣前已結束' }
+    $count = $Round.Samples.Count
+    if ($count -lt 3) {
+        Write-Diagnostic 'vram' 'round_summary' @{
+            message = '第 {0} 場，只有 {1} 筆有效樣本，略過本場' -f $Round.Number, $count
+            attempts = $Round.Attempts; mode = $Round.Mode
+        }
+        return
+    }
+
+    $dedicated = $Round.Samples | Measure-Object -Property DedicatedUsage -Average -Minimum -Maximum
+    $shared = @($Round.Samples | Where-Object { $null -ne $_.SharedUsage })
+    $Round.SampleUsed = [long]$dedicated.Average
+    $summary = @{
+        DedicatedUsage = $Round.SampleUsed
+        SharedUsage = if ($shared.Count -ge 3) {
+            [long]($shared | Measure-Object -Property SharedUsage -Average).Average
+        } else { $null }
+    }
+    Add-LiveVramSample $Round $summary ("{0} 筆平均" -f $count)
     Write-Diagnostic 'vram' 'round_summary' @{
-        message = '第 {0} 場，場內顯存 {1}' -f $Round.Number, $sample
-        mode = $Round.Mode
+        message = '第 {0} 場，已保存 {1} 筆場內樣本的平均' -f $Round.Number, $count
+        attempts = $Round.Attempts; mode = $Round.Mode
+        dedicated_min_bytes = $dedicated.Minimum; dedicated_max_bytes = $dedicated.Maximum
     }
 }
 
@@ -806,7 +823,7 @@ function Update-VramTrend {
                 $series.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2}｜{3:F2} GiB' -f $sample.Time, $sample.Round, $sample.Phase, ($sample.Used / 1GB)
             }
         }
-        $title = if ($series.Points.Count) { '每場專用顯存｜進場約 60 秒' } else { '等待進場與首次顯存採樣' }
+        $title = if ($series.Points.Count) { '每場專用顯存｜場內樣本平均' } else { '等待進場與首次顯存採樣' }
         if (-not $chart.Titles.Count) { [void]$chart.Titles.Add($title) }
         elseif ($chart.Titles[0].Text -ne $title) { $chart.Titles[0].Text = $title }
     } catch {
@@ -996,18 +1013,24 @@ function Invoke-InGame {
         $state.LastMemorySample = $null
         $state.Round = @{
             Match = $match; Number = $state.MatchCount; Mode = $state.LogTail.ModeAlias
-            NextAt = $nowMs + 60000; SampleComplete = $false; SampleUsed = $null; Completed = $false
+            NextAt = $nowMs + 60000; Attempts = 0; Samples = [Collections.Generic.List[object]]::new()
+            SampleUsed = $null; Completed = $false
         }
     }
     $round = $state.Round
-    if ($round.SampleComplete -or $nowMs -lt $round.NextAt) { return }
+    if ($round.SummarySaved -or $nowMs -lt $round.NextAt) { return }
     $memory = Read-RoundMemory $game.Id $round
     if ($state.GpuPending) { return }
-    $round.SampleComplete = $true
-    if (-not $memory) { return }
-    $round.SampleUsed = [long]$memory.DedicatedUsage
-    Add-LiveVramSample $round $memory '進場約 60 秒'
-    Set-Status ('PUBG | 第 {0} 場 | 專用 {1:F2} GiB' -f $round.Number, ($round.SampleUsed / 1GB))
+    $round.Attempts++
+    if ($memory) { $round.Samples.Add($memory) }
+    if ($round.Attempts -ge 5) {
+        Save-RoundSummary $round
+        if ($null -ne $round.SampleUsed) {
+            Set-Status ('PUBG | 第 {0} 場 | 專用平均 {1:F2} GiB' -f $round.Number, ($round.SampleUsed / 1GB))
+        }
+        return
+    }
+    $round.NextAt = $nowMs + (Get-Random -Minimum 15000 -Maximum 25001)
 }
 
 function Invoke-RoundExit {
@@ -1042,13 +1065,13 @@ function Invoke-RoundExit {
         }
         $round.Completed = $true
         $state.ArmedAt = $null
-        Set-Status ('PUBG | 離場 | 場內採樣 {0:F2} GiB' -f ($used / 1GB))
+        Set-Status ('PUBG | 離場 | 場內平均 {0:F2} GiB' -f ($used / 1GB))
         return
     }
     if ($null -eq $state.ArmedAt) {
         $state.ArmedAt = $nowMs
         Write-Diagnostic 'close_gate' 'exit_recheck_started' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold; delay_ms = 5000 }
-        Set-Status 'PUBG | 場內採樣超標，等待離場複查'
+        Set-Status 'PUBG | 場內平均超標，等待離場複查'
         return
     }
 
@@ -1406,7 +1429,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             Add-Type -AssemblyName Microsoft.VisualBasic
             $initial = $state.RestartGiB
             $inputValue = [Microsoft.VisualBasic.Interaction]::InputBox(
-                '場內採樣達到這個 GiB 數字，且確認離場後才允許重啟。', '顯存監控重啟助手｜重啟門檻', [string]$initial)
+                '場內採樣平均達到這個 GiB 數字，且確認離場後才允許重啟。', '顯存監控重啟助手｜重啟門檻', [string]$initial)
             if (-not $inputValue) { return }
             $value = 0.0
             if (-not [double]::TryParse($inputValue, [Globalization.NumberStyles]::Float,

@@ -67,13 +67,13 @@ try {
 function Set-Status { param($Message) }
 function Write-Diagnostic { param($Block,$Kind,$Data,$Level) }
 function Add-LiveVramSample {}
-function Save-RoundSummary { param($Round) $Round.SummarySaved = $true }
+
 function Read-RoundMemory { throw 'Exit must not query VRAM' }
 function Get-Game { throw 'Game close path reached unexpectedly' }
 $match = [datetime]::UtcNow
 $game = [pscustomobject]@{ Id = 1 }
 $state = @{
-    Round = @{ Match = $match; Number = 1; Completed = $false; SampleUsed = 11GB }
+    Round = @{ Match = $match; Number = 1; Completed = $false; SampleUsed = 11GB; SummarySaved = $true }
     ArmedAt = $null; RestartGiB = 10.5; GpuPending = $true
 }
 foreach ($Observe in $true, $false) {
@@ -90,21 +90,27 @@ Assert-True $state.Round.Completed 'Missing sample should finish evaluation'
 Assert-True ($null -eq $state.ArmedAt) 'Missing sample must not arm a restart'
 $state = @{ MatchCount = 0; Round = $null; LogTail = @{}; GpuPending = $false }
 $sampleCalls = 0
+$chartPoints = 0
+function Add-LiveVramSample { $script:chartPoints++ }
 function Read-RoundMemory {
     $script:sampleCalls++
-    [pscustomobject]@{ DedicatedUsage = 9GB }
+    [pscustomobject]@{ DedicatedUsage = ($script:sampleCalls * 1GB); SharedUsage = 0 }
 }
 Invoke-InGame $game $match 0
 Invoke-InGame $game $match 59999
 Assert-Equal $sampleCalls 0 'The first sample must wait 60 seconds'
-Invoke-InGame $game $match 60000
-Invoke-InGame $game $match 120000
-Assert-Equal $sampleCalls 1 'Only one sample per round'
-Assert-Equal $state.Round.SampleUsed 9GB 'Keep the round sample'
-function Read-RoundMemory { $script:sampleCalls++ }
-Invoke-InGame $game $match.AddMinutes(5) 300000
-Invoke-InGame $game $match.AddMinutes(5) 360000
-Invoke-InGame $game $match.AddMinutes(5) 420000
-Assert-Equal $sampleCalls 2 'An unavailable read must not be retried'
-Assert-True ($null -eq $state.Round.SampleUsed) 'A failed read must stay missing'
+foreach ($tick in 60000, 85000, 110000, 135000, 160000, 190000) { Invoke-InGame $game $match $tick }
+Assert-Equal $sampleCalls 5 'A long round must stop after five reads'
+Assert-Equal $state.Round.SampleUsed 3GB 'Save the arithmetic mean'
+Assert-Equal $chartPoints 1 'Only one chart point per round'
+$newMatch = $match.AddMinutes(5)
+foreach ($tick in 300000, 360000, 385000, 410000) { Invoke-InGame $game $newMatch $tick }
+Save-RoundSummary $state.Round
+Assert-Equal $state.Round.SampleUsed 7GB 'Three readings are enough to save a round'
+Assert-Equal $chartPoints 2 'Closing a round with three samples adds one point'
+$shortMatch = $match.AddMinutes(8)
+foreach ($tick in 480000, 540000, 565000) { Invoke-InGame $game $shortMatch $tick }
+Save-RoundSummary $state.Round
+Assert-True ($null -eq $state.Round.SampleUsed) 'Two readings must be excluded'
+Assert-Equal $chartPoints 2 'An incomplete round must not add a point'
 Write-Host 'VRAMWatch validation passed.'
