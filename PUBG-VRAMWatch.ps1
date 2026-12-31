@@ -788,6 +788,7 @@ function Show-VramTrend {
         }
         $state.TrendWindow = $form
         $state.TrendChart = $chart
+        $chart.add_SizeChanged({ Update-VramTrend })
         Update-VramTrend
         if (-not $Hidden) { $form.Show() }
     } catch {
@@ -818,8 +819,8 @@ function Save-VramTrendImage {
 function Add-LiveVramSample {
     param($Round, [object[]]$Samples)
     if ($state.LiveSamples.Count -ge 4096) { $state.LiveSamples.RemoveAt(0) }
-    $state.TrendDedicatedCapacity = [Math]::Max([long]$state.TrendDedicatedCapacity, [long]$Round.Samples[0].Capacity)
-    $state.TrendSharedCapacity = [Math]::Max([long]$state.TrendSharedCapacity, [long]$Round.Samples[0].SharedCapacity)
+    $state.TrendDedicatedCapacity = [Math]::Max([long]$state.TrendDedicatedCapacity, [long]$Samples[0].Capacity)
+    $state.TrendSharedCapacity = [Math]::Max([long]$state.TrendSharedCapacity, [long]$Samples[0].SharedCapacity)
     $state.LiveSamples.Add([pscustomobject]@{
         Round = $Round.Number
         Samples = $Samples
@@ -840,11 +841,19 @@ function Update-VramTrend {
         if ($state.LiveSamples.Count) {
             $first = $state.LiveSamples[0].Round
             $end = $state.LiveSamples[$state.LiveSamples.Count - 1].Round
+            $visibleWidth = [Math]::Max(1, $chart.ClientSize.Width - 110)
+            $span = $end - $first + 2
+            $compact = $visibleWidth / $span -lt 18
+            $labelInterval = [Math]::Max(1, [Math]::Ceiling(64 * $span / $visibleWidth))
             foreach ($panelArea in $area, $sharedArea) {
                 $panelArea.AxisX.Minimum = $first - 1
                 $panelArea.AxisX.Maximum = $end + 1
+                $panelArea.AxisX.Interval = $labelInterval
             }
+            $modeChanged = $chart.Tag -ne $compact
+            $chart.Tag = $compact
             foreach ($panelSeries in $series, $sharedSeries) {
+                if ($modeChanged) { $panelSeries.Points.Clear() }
                 while ($panelSeries.Points.Count -and $panelSeries.Points[0].XValue -lt $first) {
                     $panelSeries.Points.RemoveAt(0)
                 }
@@ -854,17 +863,29 @@ function Update-VramTrend {
             while ($start -gt 0 -and $state.LiveSamples[$start - 1].Round -gt $last) { $start-- }
             for ($i = $start; $i -lt $state.LiveSamples.Count; $i++) {
                 $group = $state.LiveSamples[$i]
-                foreach ($sample in $group.Samples) {
-                    $n = $series.Points.AddXY([double]$group.Round, [double]($sample.DedicatedUsage / 1GB))
-                    $series.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜專用 {2:F2} GiB' -f $sample.Time, $group.Round, ($sample.DedicatedUsage / 1GB)
-                    if ($null -ne $sample.SharedUsage) {
-                        $sharedPoint = $sharedSeries.Points.AddXY([double]$group.Round, [double]($sample.SharedUsage / 1GB))
-                        $sharedSeries.Points[$sharedPoint].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜共用 {2:F2} GiB' -f $sample.Time, $group.Round, ($sample.SharedUsage / 1GB)
+                foreach ($panelSeries in $series, $sharedSeries) {
+                    $metric = if ($panelSeries.Name -eq 'Dedicated') { 'DedicatedUsage' } else { 'SharedUsage' }
+                    $samples = @($group.Samples | Where-Object { $null -ne $_.$metric })
+                    if (-not $samples.Count) { continue }
+                    if ($compact) {
+                        $ordered = @($samples | Sort-Object -Property $metric)
+                        $middle = [int][Math]::Floor(($ordered.Count - 1) / 2)
+                        $n = $panelSeries.Points.AddXY([double]$group.Round, [double]($ordered[$middle].$metric / 1GB))
+                        $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:F2}、最高 {3:F2} GiB' -f
+                            $group.Round, $ordered.Count, ($ordered[0].$metric / 1GB), ($ordered[-1].$metric / 1GB)
+                        continue
+                    }
+                    foreach ($sample in $samples) {
+                        $n = $panelSeries.Points.AddXY([double]$group.Round, [double]($sample.$metric / 1GB))
+                        $panelSeries.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2:F2} GiB' -f
+                            $sample.Time, $group.Round, ($sample.$metric / 1GB)
                     }
                 }
             }
         }
-        $title = if ($series.Points.Count) { '每場 GPU 記憶體｜實測分布' } else { '等待進場與首次顯存採樣' }
+        $title = if (-not $series.Points.Count) { '等待進場與首次顯存採樣' }
+        elseif ($chart.Tag) { '每場 GPU 記憶體｜代表讀值' }
+        else { '每場 GPU 記憶體｜實測分布' }
         if (-not $chart.Titles.Count) { [void]$chart.Titles.Add($title) }
         elseif ($chart.Titles[0].Text -ne $title) { $chart.Titles[0].Text = $title }
     } catch {
