@@ -542,64 +542,41 @@ function Request-PubgForeground {
     }
 }
 
-function Get-PubgLaunchFocusSnapshot {
-    param($Game, [IntPtr]$Handle)
-    $Game.Refresh()
-    '前景 HWND={0}，主視窗 HWND={1}，目標可見={2}，目標最小化={3}' -f
-        [VRAMWatch.WindowFocus]::GetForegroundWindow(), $Game.MainWindowHandle,
-        [VRAMWatch.WindowFocus]::IsWindowVisible($Handle), [VRAMWatch.WindowFocus]::IsIconic($Handle)
-}
-
-function Stop-PubgLaunchFocusTrace {
+function Stop-PubgLaunchFocusRetry {
     if ($state.LaunchFocusTimer) {
         $state.LaunchFocusTimer.Stop()
         $state.LaunchFocusTimer.Dispose()
         $state.LaunchFocusTimer = $null
     }
-    $state.LaunchFocusTrace = $null
+    $state.LaunchFocusRetry = $null
 }
 
-function Update-PubgLaunchFocusTrace {
-    $trace = $state.LaunchFocusTrace
-    if (-not $trace) { return }
-    try {
-        if ($trace.Game.HasExited) {
-            Stop-PubgLaunchFocusTrace
-            return
-        }
-        $elapsed = $clock.ElapsedMilliseconds - $trace.Started
-        $snapshot = Get-PubgLaunchFocusSnapshot $trace.Game $trace.Handle
-        if ($snapshot -ne $trace.Last) {
-            $trace.Last = $snapshot
-            $trace.Changed = $true
-            Write-PubgLaunchTrace ("切換後 +{0:F1} 秒，{1}" -f ($elapsed / 1000), $snapshot)
-        }
-        if ($elapsed -ge 30000) {
-            if (-not $trace.Changed) { Write-PubgLaunchTrace '切換後 30 秒內視窗狀態未變。' }
-            Stop-PubgLaunchFocusTrace
-        }
-    } catch {
-        Stop-PubgLaunchFocusTrace
-        Write-PubgLaunchTrace ('焦點追蹤失敗。' + $_.Exception.Message)
-    }
-}
-
-function Start-PubgLaunchFocusTrace {
+function Start-PubgLaunchFocusRetry {
     param($Game, [IntPtr]$Handle)
-    Stop-PubgLaunchFocusTrace
-    try {
-        $state.LaunchFocusTrace = @{
-            Game = $Game; Handle = $Handle; Started = $clock.ElapsedMilliseconds
-            Last = Get-PubgLaunchFocusSnapshot $Game $Handle; Changed = $false
-        }
-        $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
-        $state.LaunchFocusTimer.Interval = 500
-        $state.LaunchFocusTimer.add_Tick({ Update-PubgLaunchFocusTrace })
-        $state.LaunchFocusTimer.Start()
-    } catch {
-        Stop-PubgLaunchFocusTrace
-        Write-PubgLaunchTrace ('無法啟動焦點追蹤。' + $_.Exception.Message)
+    $state.LaunchFocusRetry = @{
+        Game = $Game; Handle = $Handle
+        Foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
     }
+    $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
+    $state.LaunchFocusTimer.Interval = 500
+    $state.LaunchFocusTimer.add_Tick({
+        $retry = $state.LaunchFocusRetry
+        Stop-PubgLaunchFocusRetry
+        try {
+            if (-not $retry -or $retry.Game.HasExited) { return }
+            $foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
+            if ($foreground -eq $retry.Handle -or $foreground -ne $retry.Foreground) { return }
+            $retry.Game.Refresh()
+            if ($retry.Game.MainWindowHandle -ne $retry.Handle -or
+                -not [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Handle)) { return }
+            Request-PubgForeground $retry.Handle
+            $focused = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $retry.Handle
+            Write-PubgLaunchTrace "前景切換已補試一次，已在前景=$focused"
+        } catch {
+            Write-PubgLaunchTrace ('前景補試未完成。' + $_.Exception.Message)
+        }
+    })
+    $state.LaunchFocusTimer.Start()
 }
 
 function Confirm-PubgLaunchWindow {
@@ -623,7 +600,13 @@ function Confirm-PubgLaunchWindow {
     elseif ($null -ne $state.LaunchFocusRequested) { "尚未確認在前景，切換請求回傳=$($state.LaunchFocusRequested)" }
     else { '尚未確認在前景' }
     Write-PubgLaunchTrace "確認 PUBG 主視窗，PID=$($Game.Id)，HWND=$Handle，$bounds，$focus"
-    Start-PubgLaunchFocusTrace $Game $Handle
+    if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -ne $Handle) {
+        try { Start-PubgLaunchFocusRetry $Game $Handle }
+        catch {
+            Stop-PubgLaunchFocusRetry
+            Write-PubgLaunchTrace ('無法安排前景補試。' + $_.Exception.Message)
+        }
+    }
 }
 
 function Stop-PubgLaunchWindowWatch {
@@ -650,7 +633,7 @@ function Test-PubgLaunchWindow {
 }
 
 function Watch-PubgLaunchWindow {
-    Stop-PubgLaunchFocusTrace
+    Stop-PubgLaunchFocusRetry
     Stop-PubgLaunchWindowWatch
     $state.LaunchWindowGame = $null
     $state.LaunchWindowHookActive = $false
@@ -1350,7 +1333,7 @@ $state = @{
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
     LaunchWindowPollUntil = 0L; LaunchVisibleWindows = $null
-    LaunchFocusTimer = $null; LaunchFocusTrace = $null
+    LaunchFocusTimer = $null; LaunchFocusRetry = $null
     FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null
@@ -1788,7 +1771,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
 } finally {
     if ($state.RestartAttempt) { Set-RestartStage $state.RestartAttempt.Stage 'Assistant exited before restart completed' 'cancelled' }
     if ($timer) { $timer.Dispose() }
-    Stop-PubgLaunchFocusTrace
+    Stop-PubgLaunchFocusRetry
     Stop-PubgLaunchWindowWatch
     Close-GpuWorker
     if ($Observe -and $state.LiveSamples.Count) { Save-VramTrendImage }
