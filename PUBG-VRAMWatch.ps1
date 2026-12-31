@@ -898,6 +898,14 @@ function Show-VramTrend {
             $area.AxisY.Title = $panel.Label
             $area.AxisY.LabelStyle.Format = '0.#'
             $area.AxisY.Minimum = 0
+            $trend = [Windows.Forms.DataVisualization.Charting.Series]::new($panel.Name + 'Trend')
+            $chart.Series.Add($trend)
+            $trend.ChartArea = $panel.Name
+            $trend.ChartType = 'Line'
+            $trend.Color = $panel.Color
+            $trend.BorderWidth = 2
+            $trend.EmptyPointStyle.Color = [Drawing.Color]::Transparent
+
             $series = [Windows.Forms.DataVisualization.Charting.Series]::new($panel.Name)
             $chart.Series.Add($series)
             $series.ChartArea = $panel.Name
@@ -971,7 +979,7 @@ function Update-VramTrend {
             }
             $modeChanged = $chart.Tag -ne $compact
             $chart.Tag = $compact
-            foreach ($panelSeries in $series, $sharedSeries) {
+            foreach ($panelSeries in $series, $sharedSeries, $chart.Series['DedicatedTrend'], $chart.Series['SharedTrend']) {
                 if ($modeChanged) { $panelSeries.Points.Clear() }
                 while ($panelSeries.Points.Count -and $panelSeries.Points[0].XValue -lt $first) {
                     $panelSeries.Points.RemoveAt(0)
@@ -986,10 +994,20 @@ function Update-VramTrend {
                     $metric = if ($panelSeries.Name -eq 'Dedicated') { 'DedicatedUsage' } else { 'SharedUsage' }
                     $samples = @($group.Samples | Where-Object { $null -ne $_.$metric })
                     if (-not $samples.Count) { continue }
+                    $ordered = @($samples | Sort-Object -Property $metric)
+                    $middle = [int][Math]::Floor(($ordered.Count - 1) / 2)
+                    $representative = [double]($ordered[$middle].$metric / 1GB)
+                    $trend = $chart.Series[$panelSeries.Name + 'Trend']
+                    if ($trend.Points.Count) {
+                        $previous = $trend.Points[$trend.Points.Count - 1].XValue
+                        if ($group.Round -gt $previous + 1) {
+                            $gap = $trend.Points.AddXY([double]($previous + 1), 0.0)
+                            $trend.Points[$gap].IsEmpty = $true
+                        }
+                    }
+                    [void]$trend.Points.AddXY([double]$group.Round, $representative)
                     if ($compact) {
-                        $ordered = @($samples | Sort-Object -Property $metric)
-                        $middle = [int][Math]::Floor(($ordered.Count - 1) / 2)
-                        $n = $panelSeries.Points.AddXY([double]$group.Round, [double]($ordered[$middle].$metric / 1GB))
+                        $n = $panelSeries.Points.AddXY([double]$group.Round, $representative)
                         $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:0.#}、最高 {3:0.#} GB' -f
                             $group.Round, $ordered.Count, ($ordered[0].$metric / 1GB), ($ordered[-1].$metric / 1GB)
                         continue
