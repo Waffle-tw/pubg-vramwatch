@@ -357,8 +357,9 @@ function Write-Diagnostic {
         [switch]$Startup
     )
     if (-not $Observe -and -not $state.FullDiagnostics -and -not $Startup) { return }
-    $message = if ($diagnosticLabels.ContainsKey($Kind)) { $diagnosticLabels[$Kind] } else { $Kind.Replace('_',' ') }
-    if ($Data.message) { $message += '。' + ([string]$Data.message -replace '[\r\n]+',' ') }
+    $message = if ($Data.message) { ([string]$Data.message -replace '[\r\n]+',' ').Trim() }
+    elseif ($diagnosticLabels.ContainsKey($Kind)) { $diagnosticLabels[$Kind] }
+    else { $Kind.Replace('_',' ') }
     $flat = @{}
     foreach ($key in $Data.Keys) {
         if ($Data[$key] -is [System.Collections.IDictionary]) {
@@ -368,14 +369,20 @@ function Write-Diagnostic {
     $details = foreach ($key in ($flat.Keys | Sort-Object)) {
         if ($key -eq 'message') { continue }
         $value = $flat[$key]
-        if ($null -eq $value) { continue }
+        if ($null -eq $value -or ($value -is [string] -and [string]::IsNullOrWhiteSpace($value))) { continue }
         if ($key -like '*_bytes') {
-            '{0}={1:F2} GiB' -f ($key -replace '_bytes$',''), ([double]$value / 1GB)
+            $key = $key -replace '_bytes$', '_gib'
+            $value = ([double]$value / 1GB).ToString('F2', [Globalization.CultureInfo]::InvariantCulture)
+        } elseif ($value -is [IFormattable]) {
+            $value = $value.ToString($null, [Globalization.CultureInfo]::InvariantCulture)
         } else {
-            '{0}={1}' -f $key, ([string]$value -replace '[\r\n]+',' ')
+            $value = [string]$value -replace '[\r\n]+',' '
         }
+        if ($value -match '[\s="|\\]') { $value = ConvertTo-Json -InputObject $value -Compress }
+        '{0}={1}' -f $key, $value
     }
-    $line = '[{0:yyyy-MM-dd HH:mm:ss zzz}] [{1}] [{2}] {3}' -f (Get-Date), $Level.ToUpperInvariant(), $Block, $message
+    $line = '[{0:yyyy-MM-dd HH:mm:ss.fff zzz}] [{1}] [{2}.{3}] {4}' -f
+        (Get-Date), $Level.ToUpperInvariant(), $Block, $Kind, $message
     if ($details) { $line += ' | ' + ($details -join '  ') }
     if ($Observe) { try { [Console]::WriteLine($line) } catch {} }
     if (-not $Startup -and -not $state.FullDiagnostics) { return }
@@ -1277,7 +1284,7 @@ function Invoke-RoundExit {
     if ((Get-SteamPubgState).Running -ne 1) {
         $state.QuietUntil = $clock.Elapsed.TotalSeconds + 5
         Set-Status 'PUBG | Steam running state not verified'
-        Write-Diagnostic 'close_gate' 'close_skipped' @{ reason = 'steam_running_not_verified'; game_pid = $game.Id } -Level error
+        Write-Diagnostic 'close_gate' 'close_skipped' @{ reason = 'steam_running_not_verified'; game_pid = $game.Id } -Level warn
         return
     }
     $state.RestartSequence++
@@ -1387,7 +1394,7 @@ $ownsMutex = $false
 try {
     try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
     if (-not $ownsMutex) {
-        Write-Diagnostic 'assistant' 'already_running' @{ message = 'Another assistant instance is running.' } -Level error
+        Write-Diagnostic 'assistant' 'already_running' @{ message = '已有另一個助手實例在執行。' } -Level warn
         return
     }
     if ($Observe) {
