@@ -825,11 +825,12 @@ function Save-RoundSummary {
 }
 
 function Set-RestartLimit {
-    param($Value)
+    param($Value, [switch]$StableUsage)
     if ($null -ne $Value -and ([double]::IsNaN($Value) -or [double]::IsInfinity($Value) -or $Value -lt 0.1 -or $Value -gt 128)) {
         throw 'Invalid restart threshold.'
     }
-    $stored = if ($null -eq $Value) { 'Off' }
+    $stored = if ($StableUsage) { 'Stable80' }
+    elseif ($null -eq $Value) { 'Off' }
     else { ([double]$Value).ToString([Globalization.CultureInfo]::InvariantCulture) }
     if ($Portable) {
         [IO.Directory]::CreateDirectory($observationRoot) | Out-Null
@@ -838,10 +839,11 @@ function Set-RestartLimit {
         [Microsoft.Win32.Registry]::SetValue($settingsKey, 'RestartGiB', $stored)
     }
     $state.RestartGiB = $Value
+    $state.RestartStable80 = [bool]$StableUsage
     if ($null -ne $state.ArmedAt -and $state.Round) { $state.Round.Completed = $true }
     $state.ArmedAt = $null
     $state.SampleEpoch++
-    Write-Diagnostic 'close_gate' 'threshold_changed' @{ threshold_gib = $Value }
+    Write-Diagnostic 'close_gate' 'threshold_changed' @{ threshold_gib = $Value; stable_80 = [bool]$StableUsage }
 }
 
 function Show-VramTrend {
@@ -1220,6 +1222,21 @@ function Invoke-InGame {
     $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
 }
 
+function Test-StableVramRestart {
+    param($Samples)
+    if ($Samples.Count -lt 3) { return $false }
+    $recent = @($Samples | Select-Object -Last 3)
+    $capacity = [long]$recent[0].Capacity
+    if ($capacity -le 0) { return $false }
+    foreach ($sample in $recent) {
+        if ($sample.Capacity -ne $capacity -or $sample.DedicatedUsage -lt ($capacity * 0.8)) {
+            return $false
+        }
+    }
+    $range = $recent | Measure-Object -Property DedicatedUsage -Minimum -Maximum
+    return ($range.Maximum - $range.Minimum) -le 128MB
+}
+
 function Invoke-RoundExit {
     param($Game, $Started, [string]$Phase, $Match, [long]$NowMs)
 
@@ -1246,9 +1263,13 @@ function Invoke-RoundExit {
 
     $used = [long]$round.SampleUsed
     $threshold = $state.RestartGiB
-    if ($null -eq $threshold -or $used -lt ($threshold * 1GB)) {
-        if ($null -ne $threshold) {
-            Write-Diagnostic 'close_gate' 'restart_skipped' @{ reason = 'below_threshold'; round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold }
+    $stableMode = $state.RestartStable80
+    $eligible = if ($stableMode) { Test-StableVramRestart $round.Samples }
+    else { $null -ne $threshold -and $used -ge ($threshold * 1GB) }
+    if (-not $eligible) {
+        if ($stableMode -or $null -ne $threshold) {
+            $reason = if ($stableMode) { 'stable_80_not_met' } else { 'below_threshold' }
+            Write-Diagnostic 'close_gate' 'restart_skipped' @{ reason = $reason; round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold }
         }
         $round.Completed = $true
         $state.ArmedAt = $null
@@ -1257,7 +1278,7 @@ function Invoke-RoundExit {
     }
     if ($null -eq $state.ArmedAt) {
         $state.ArmedAt = $nowMs
-        Write-Diagnostic 'close_gate' 'exit_recheck_started' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold; delay_ms = 5000 }
+        Write-Diagnostic 'close_gate' 'exit_recheck_started' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold; stable_80 = $stableMode; delay_ms = 5000 }
         Set-Status 'PUBG | 場內基準達標，等待離場複查'
         return
     }
@@ -1311,6 +1332,7 @@ $observationRoot = if ($Portable) { Join-Path $PSScriptRoot 'Log' }
 else { Join-Path $env:LOCALAPPDATA 'PUBG-VRAMWatch\Log' }
 $portableThresholdPath = Join-Path $observationRoot 'restart-threshold.txt'
 $restartGiB = $null
+$restartStable80 = $false
 try {
     $saved = if ($Portable) {
         if ([IO.File]::Exists($portableThresholdPath)) {
@@ -1319,6 +1341,7 @@ try {
     } else {
         [Microsoft.Win32.Registry]::GetValue($settingsKey, 'RestartGiB', $null)
     }
+    $restartStable80 = $saved -eq 'Stable80'
     $number = 0.0
     if ($saved -and [double]::TryParse($saved, [Globalization.NumberStyles]::Float,
             [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -and $number -ge 0.1 -and $number -le 128) {
@@ -1333,7 +1356,7 @@ $state = @{
     GameId = $null; GameStarted = $null; GameProcess = $null
     GpuWork = $null; GpuRunspace = $null; GpuPending = $false; SampleEpoch = 0L
     LogTail = @{}
-    ArmedAt = $null; RestartGiB = $restartGiB
+    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
@@ -1612,6 +1635,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $statusItem.Enabled = $false
     $thresholdItem = $menu.Items.Add('設定重啟門檻')
     $editThreshold = $thresholdItem.DropDownItems.Add('輸入專用顯存門檻（GiB）')
+    $stableOption = $thresholdItem.DropDownItems.Add('專用顯存達 80% 且趨穩')
     $offOption = $thresholdItem.DropDownItems.Add('停用自動重啟')
     $editThreshold.add_Click({
         try {
@@ -1630,6 +1654,10 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         } catch {
             Write-MenuError $_
         }
+    })
+    $stableOption.add_Click({
+        try { Set-RestartLimit -StableUsage }
+        catch { Write-MenuError $_ }
     })
     $offOption.add_Click({
         try { Set-RestartLimit $null }
@@ -1663,7 +1691,8 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     })
     $menu.add_Opening({
         $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
-        $thresholdItem.Text = if ($null -ne $state.RestartGiB) { '重啟門檻：{0:g} GiB' -f $state.RestartGiB }
+        $thresholdItem.Text = if ($state.RestartStable80) { '重啟門檻：80% 且趨穩' }
+        elseif ($null -ne $state.RestartGiB) { '重啟門檻：{0:g} GiB' -f $state.RestartGiB }
         else { '重啟門檻：停用' }
     })
     $diagMenu = $menu.Items.Add('診斷工具')
