@@ -780,6 +780,7 @@ function Read-RoundMemory {
         if (-not $memory) { throw 'GPU unavailable or ambiguous. Use -ListAdapters.' }
         if ($Round.Adapter -and $Round.Adapter -ne $memory.Name) { throw 'GPU adapter changed within the round.' }
         $Round.Adapter = $memory.Name
+        if ($memory.Capacity -gt 0) { $state.RestartReferenceGiB = $memory.Capacity * 0.8 / 1GB }
         $state.LastMemorySample = [ordered]@{
             dedicated_bytes = $memory.DedicatedUsage; shared_bytes = $memory.SharedUsage
             sample_ms = $clock.ElapsedMilliseconds; adapter = $memory.Name; round = $Round.Number
@@ -829,7 +830,9 @@ function Set-RestartLimit {
     if ($null -ne $Value -and ([double]::IsNaN($Value) -or [double]::IsInfinity($Value) -or $Value -lt 0.1 -or $Value -gt 128)) {
         throw 'Invalid restart threshold.'
     }
-    $stored = if ($StableUsage) { 'Stable80' }
+    $stored = if ($StableUsage) {
+        'Stable80:' + ([double]$Value).ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+    }
     elseif ($null -eq $Value) { 'Off' }
     else { ([double]$Value).ToString([Globalization.CultureInfo]::InvariantCulture) }
     if ($Portable) {
@@ -1223,13 +1226,14 @@ function Invoke-InGame {
 }
 
 function Test-StableVramRestart {
-    param($Samples)
+    param($Samples, $AppliedGiB)
     if ($Samples.Count -lt 3) { return $false }
     $recent = @($Samples | Select-Object -Last 3)
     $capacity = [long]$recent[0].Capacity
     if ($capacity -le 0) { return $false }
+    $minimum = [Math]::Max([double]($capacity * 0.8), [double]($AppliedGiB * 1GB))
     foreach ($sample in $recent) {
-        if ($sample.Capacity -ne $capacity -or $sample.DedicatedUsage -lt ($capacity * 0.8)) {
+        if ($sample.Capacity -ne $capacity -or $sample.DedicatedUsage -lt $minimum) {
             return $false
         }
     }
@@ -1264,7 +1268,7 @@ function Invoke-RoundExit {
     $used = [long]$round.SampleUsed
     $threshold = $state.RestartGiB
     $stableMode = $state.RestartStable80
-    $eligible = if ($stableMode) { Test-StableVramRestart $round.Samples }
+    $eligible = if ($stableMode) { Test-StableVramRestart $round.Samples $threshold }
     else { $null -ne $threshold -and $used -ge ($threshold * 1GB) }
     if (-not $eligible) {
         if ($stableMode -or $null -ne $threshold) {
@@ -1341,7 +1345,8 @@ try {
     } else {
         [Microsoft.Win32.Registry]::GetValue($settingsKey, 'RestartGiB', $null)
     }
-    $restartStable80 = $saved -eq 'Stable80'
+    $restartStable80 = $saved -eq 'Stable80' -or $saved -like 'Stable80:*'
+    if ($saved -like 'Stable80:*') { $saved = $saved.Substring(9) }
     $number = 0.0
     if ($saved -and [double]::TryParse($saved, [Globalization.NumberStyles]::Float,
             [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -and $number -ge 0.1 -and $number -le 128) {
@@ -1356,7 +1361,7 @@ $state = @{
     GameId = $null; GameStarted = $null; GameProcess = $null
     GpuWork = $null; GpuRunspace = $null; GpuPending = $false; SampleEpoch = 0L
     LogTail = @{}
-    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80
+    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
@@ -1656,7 +1661,11 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         }
     })
     $stableOption.add_Click({
-        try { Set-RestartLimit -StableUsage }
+        try {
+            if ($null -ne $state.RestartReferenceGiB) {
+                Set-RestartLimit $state.RestartReferenceGiB -StableUsage
+            }
+        }
         catch { Write-MenuError $_ }
     })
     $offOption.add_Click({
@@ -1691,8 +1700,16 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     })
     $menu.add_Opening({
         $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
-        $thresholdItem.Text = if ($state.RestartStable80) { '重啟門檻：80% 且趨穩' }
+        $reference = $state.RestartReferenceGiB
+        $stableOption.Enabled = $null -ne $reference
+        $stableOption.Text = if ($stableOption.Enabled) { '套用參考值 {0:0.##} GB（80% 且趨穩）' -f $reference }
+        else { '套用參考值（等待顯存讀值）' }
+        $stableOption.Checked = [bool]$state.RestartStable80
+        $thresholdItem.Text = if ($state.RestartStable80 -and $null -ne $state.RestartGiB) {
+            '重啟門檻：{0:0.##} GB 且趨穩' -f $state.RestartGiB
+        } elseif ($state.RestartStable80) { '重啟門檻：80% 且趨穩' }
         elseif ($null -ne $state.RestartGiB) { '重啟門檻：{0:g} GiB' -f $state.RestartGiB }
+        elseif ($null -ne $reference) { '重啟停用｜參考 {0:0.##} GB' -f $reference }
         else { '重啟門檻：停用' }
     })
     $diagMenu = $menu.Items.Add('診斷工具')
