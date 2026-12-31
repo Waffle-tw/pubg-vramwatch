@@ -466,6 +466,30 @@ public static uint GetTopLevelWindowProcess(System.IntPtr hwnd) {
     GetWindowThreadProcessId(hwnd, out processId);
     return processId;
 }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct WindowRect { public int Left, Top, Right, Bottom; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct MonitorInfo {
+    public int Size;
+    public WindowRect Monitor, Work;
+    public uint Flags;
+}
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+private static extern bool GetWindowRect(System.IntPtr hwnd, out WindowRect bounds);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+private static extern System.IntPtr MonitorFromWindow(System.IntPtr hwnd, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+private static extern bool GetMonitorInfo(System.IntPtr monitor, ref MonitorInfo info);
+
+public static int[] GetWindowDimensions(System.IntPtr hwnd) {
+    WindowRect bounds;
+    var monitor = new MonitorInfo();
+    monitor.Size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(MonitorInfo));
+    if (!GetWindowRect(hwnd, out bounds) || !GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref monitor))
+        return null;
+    return new[] { bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
+        monitor.Monitor.Right - monitor.Monitor.Left, monitor.Monitor.Bottom - monitor.Monitor.Top };
+}
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern System.IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -480,15 +504,16 @@ public static void Watch(System.Action<uint, System.IntPtr> onWindowEvent) {
     const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     const uint EVENT_OBJECT_CREATE = 0x8000;
     const uint EVENT_OBJECT_SHOW = 0x8002;
+    const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     callback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) => {
         if (objectId == 0 && childId == 0 && hwnd != System.IntPtr.Zero &&
             (eventId == EVENT_SYSTEM_FOREGROUND || eventId == EVENT_OBJECT_CREATE ||
-             (eventId == EVENT_OBJECT_SHOW && IsWindowVisible(hwnd))))
+             ((eventId == EVENT_OBJECT_SHOW || eventId == EVENT_OBJECT_LOCATIONCHANGE) && IsWindowVisible(hwnd))))
             onWindowEvent(eventId, hwnd);
     };
     callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(callback);
-    showHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, System.IntPtr.Zero,
+    showHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, System.IntPtr.Zero,
         callback, 0, 0, WINEVENT_SKIPOWNPROCESS);
     if (showHook != System.IntPtr.Zero)
         foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
@@ -543,11 +568,32 @@ function Request-PubgForeground {
     }
 }
 
+function Confirm-PubgLaunchWindow {
+    param($Game, [IntPtr]$Handle)
+    if ($state.LaunchWindowGame -and $state.ForegroundWindow -eq $Handle) { return }
+    $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($Handle)
+    if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { return }
+    $bounds = '{0}×{1}，螢幕 {2}×{3}' -f $size[0], $size[1], $size[2], $size[3]
+    if ($size[0] * 3 -lt $size[2] -and $size[1] * 3 -lt $size[3]) {
+        if ($state.LastSmallLaunchWindow -ne $Handle) {
+            $state.LastSmallLaunchWindow = $Handle
+            Write-PubgLaunchTrace "略過小型啟動視窗，PID=$($Game.Id)，HWND=$Handle，$bounds"
+        }
+        return
+    }
+    Write-PubgLaunchTrace "接受遊戲視窗，PID=$($Game.Id)，HWND=$Handle，$bounds"
+    $state.LaunchWindowGame = $Game
+    $state.ForegroundWindow = $Handle
+    Request-PubgForeground $Handle
+    $state.LaunchHadFocus = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
+}
+
 function Watch-PubgLaunchWindow {
     $state.LaunchWindowGame = $null
     $state.LaunchWindowHookActive = $false
     $state.LaunchTraceUntil = $null
     $state.LaunchHadFocus = $false
+    $state.LastSmallLaunchWindow = [IntPtr]::Zero
     Write-PubgLaunchTrace '開始等待 PUBG 視窗顯示通知，等候上限 180 秒。'
     try {
         Initialize-PubgWindowEvents
@@ -569,13 +615,13 @@ function Watch-PubgLaunchWindow {
                     32770 { '顯示' }
                     3 { '取得焦點' }
                 }
-                Write-PubgLaunchTrace "PUBG 視窗$kind，PID=$ownerId，HWND=$Handle，MainWindowHandle=$($game.MainWindowHandle)"
+                if ($kind) {
+                    Write-PubgLaunchTrace "PUBG 視窗$kind，PID=$ownerId，HWND=$Handle，MainWindowHandle=$($game.MainWindowHandle)"
+                }
                 if ($EventId -eq 3 -and $state.ForegroundWindow -eq $Handle) { $state.LaunchHadFocus = $true }
-                if ($EventId -ne 32770 -or $null -eq $state.LaunchUntil -or $state.ForegroundWindow -eq $Handle) { return }
-                $state.LaunchWindowGame = $game
-                $state.ForegroundWindow = $Handle
-                Request-PubgForeground $Handle
-                $state.LaunchHadFocus = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
+                if ($null -ne $state.LaunchUntil -and $EventId -in 32770, 32779) {
+                    Confirm-PubgLaunchWindow $game $Handle
+                }
             } catch {
                 Write-PubgLaunchTrace ('視窗事件處理失敗。' + $_.Exception.Message)
                 Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
@@ -1677,11 +1723,8 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             Watch-PubgLaunchWindow
             # Steam could have shown the window between the initial probe and hook registration.
             if ($state.LaunchWindowHookActive) {
-                $state.LaunchWindowGame = Get-Game -Refresh
-                if ($state.LaunchWindowGame) {
-                    $state.ForegroundWindow = $state.LaunchWindowGame.MainWindowHandle
-                    Request-PubgForeground $state.ForegroundWindow
-                }
+                $existingWindow = Get-Game -Refresh
+                if ($existingWindow) { Confirm-PubgLaunchWindow $existingWindow $existingWindow.MainWindowHandle }
             }
         } else {
             Set-Status 'PUBG | Steam 狀態無法確認，請從 Steam 啟動遊戲'
