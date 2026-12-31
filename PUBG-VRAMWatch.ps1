@@ -1029,7 +1029,7 @@ function Invoke-Monitor {
             Set-Status 'PUBG | Steam 正在更新遊戲'
             return
         }
-        if ($LaunchWithSteam -and -not $Portable -and $state.GameId -and $steamRunning -eq 0) {
+        if ($state.GameId -and $steamRunning -eq 0) {
             $context.ExitThread()
             return
         }
