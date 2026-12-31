@@ -883,6 +883,7 @@ function Show-VramTrend {
             $trend.ChartType = 'Line'
             $trend.Color = $panel.Color
             $trend.BorderWidth = 2
+            $trend.MarkerStyle = $panel.Marker
             $trend.EmptyPointStyle.Color = [Drawing.Color]::Transparent
 
             $series = [Windows.Forms.DataVisualization.Charting.Series]::new($panel.Name)
@@ -964,7 +965,8 @@ function Update-VramTrend {
                     $panelSeries.Points.RemoveAt(0)
                 }
             }
-            $last = if ($series.Points.Count) { $series.Points[$series.Points.Count - 1].XValue } else { $first - 1 }
+            $dedicatedTrend = $chart.Series['DedicatedTrend']
+            $last = if ($dedicatedTrend.Points.Count) { $dedicatedTrend.Points[$dedicatedTrend.Points.Count - 1].XValue } else { $first - 1 }
             $start = $state.LiveSamples.Count
             while ($start -gt 0 -and $state.LiveSamples[$start - 1].Round -gt $last) { $start-- }
             for ($i = $start; $i -lt $state.LiveSamples.Count; $i++) {
@@ -973,29 +975,25 @@ function Update-VramTrend {
                     $metric = if ($panelSeries.Name -eq 'Dedicated') { 'DedicatedUsage' } else { 'SharedUsage' }
                     $samples = @($group.Samples | Where-Object { $null -ne $_.$metric })
                     if (-not $samples.Count) { continue }
-                    $ordered = @($samples | Sort-Object -Property $metric)
                     $initial = @($group.Samples | Select-Object -First 3 | Where-Object { $null -ne $_.$metric })
-                    $representative = if ($initial.Count -eq 3) {
-                        ($initial | Measure-Object -Property $metric -Average).Average / 1GB
-                    }
-                    $trend = $chart.Series[$panelSeries.Name + 'Trend']
-                    if ($null -ne $representative -and $trend.Points.Count) {
-                        $previous = $trend.Points[$trend.Points.Count - 1].XValue
-                        if ($group.Round -gt $previous + 1) {
-                            $gap = $trend.Points.AddXY([double]($previous + 1), 0.0)
-                            $trend.Points[$gap].IsEmpty = $true
+                    if ($initial.Count -eq 3) {
+                        $representative = ($initial | Measure-Object -Property $metric -Average).Average / 1GB
+                        $trend = $chart.Series[$panelSeries.Name + 'Trend']
+                        if ($trend.Points.Count) {
+                            $previous = $trend.Points[$trend.Points.Count - 1].XValue
+                            if ($group.Round -gt $previous + 1) {
+                                $gap = $trend.Points.AddXY([double]($previous + 1), 0.0)
+                                $trend.Points[$gap].IsEmpty = $true
+                            }
                         }
+                        $n = $trend.Points.AddXY([double]$group.Round, [double]$representative)
+                        $range = $samples | Measure-Object -Property $metric -Minimum -Maximum
+                        $trend.Points[$n].ToolTip = '第 {0} 場｜前三筆平均 {1:0.#} GB｜{2} 筆，最低 {3:0.#}、最高 {4:0.#} GB' -f
+                            $group.Round, $representative, $samples.Count, ($range.Minimum / 1GB), ($range.Maximum / 1GB)
                     }
-                    if ($null -ne $representative) {
-                        [void]$trend.Points.AddXY([double]$group.Round, [double]$representative)
-                    }
-                    if ($compact -and $null -ne $representative) {
-                        $n = $panelSeries.Points.AddXY([double]$group.Round, $representative)
-                        $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:0.#}、最高 {3:0.#} GB｜前三筆平均 {4:0.#} GB' -f
-                            $group.Round, $ordered.Count, ($ordered[0].$metric / 1GB), ($ordered[-1].$metric / 1GB), $representative
-                        continue
-                    }
-                    foreach ($sample in $samples) {
+                    if ($compact -and $initial.Count -eq 3) { continue }
+                    $later = @($group.Samples | Select-Object -Skip 3 | Where-Object { $null -ne $_.$metric })
+                    foreach ($sample in $later) {
                         $n = $panelSeries.Points.AddXY([double]$group.Round, [double]($sample.$metric / 1GB))
                         $panelSeries.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2:0.#} GB' -f
                             $sample.Time, $group.Round, ($sample.$metric / 1GB)
@@ -1003,9 +1001,9 @@ function Update-VramTrend {
                 }
             }
         }
-        $title = if (-not $series.Points.Count) { '等待進場與首次顯存採樣' }
+        $title = if (-not $chart.Series['DedicatedTrend'].Points.Count) { '等待進場與首次顯存採樣' }
         elseif ($chart.Tag) { '每場 GPU 記憶體｜代表讀值' }
-        else { '每場 GPU 記憶體｜實測分布' }
+        else { '每場 GPU 記憶體｜基準與後段採樣' }
         if (-not $chart.Titles.Count) { [void]$chart.Titles.Add($title) }
         elseif ($chart.Titles[0].Text -ne $title) { $chart.Titles[0].Text = $title }
     } catch {
