@@ -697,13 +697,25 @@ function Save-RoundSummary {
     }
 
     $values = @($Round.Samples.DedicatedUsage | Sort-Object)
-    # Use a measured value and require a majority at or above the restart threshold.
-    $Round.SampleUsed = [long]$values[[int][Math]::Floor(($count - 1) / 2)]
-    Add-LiveVramSample $Round
+    $center = [long]$values[[int][Math]::Floor(($count - 1) / 2)]
+    $retained = @($Round.Samples | Where-Object { [Math]::Abs([long]$_.DedicatedUsage - $center) -le 128MB })
+    if ($retained.Count -lt 3) {
+        Write-Diagnostic 'vram' 'round_summary' @{
+            message = '第 {0} 場，排除偏離值後只剩 {1} 筆，略過本場' -f $Round.Number, $retained.Count
+            attempts = $Round.Attempts; valid_samples = $count; mode = $Round.Mode
+            dedicated_min_bytes = $values[0]; dedicated_max_bytes = $values[-1]
+        }
+        return
+    }
+
+    $keptValues = @($retained.DedicatedUsage | Sort-Object)
+    # Use a measured value and require a majority of retained readings at or above the threshold.
+    $Round.SampleUsed = [long]$keptValues[[int][Math]::Floor(($retained.Count - 1) / 2)]
+    Add-LiveVramSample $Round $retained
     Write-Diagnostic 'vram' 'round_summary' @{
-        message = '第 {0} 場，已保存 {1} 筆場內實測值' -f $Round.Number, $count
-        attempts = $Round.Attempts; mode = $Round.Mode
-        dedicated_min_bytes = $values[0]; dedicated_max_bytes = $values[-1]
+        message = '第 {0} 場，已保存 {1} 筆場內實測值' -f $Round.Number, $retained.Count
+        attempts = $Round.Attempts; discarded_samples = $count - $retained.Count; mode = $Round.Mode
+        dedicated_min_bytes = $keptValues[0]; dedicated_max_bytes = $keptValues[-1]
         restart_reference_bytes = $Round.SampleUsed
     }
 }
@@ -797,13 +809,13 @@ function Save-VramTrendImage {
 }
 
 function Add-LiveVramSample {
-    param($Round)
+    param($Round, [object[]]$Samples)
     if ($state.LiveSamples.Count -ge 4096) { $state.LiveSamples.RemoveAt(0) }
     $state.TrendDedicatedCapacity = [Math]::Max([long]$state.TrendDedicatedCapacity, [long]$Round.Samples[0].Capacity)
     $state.TrendSharedCapacity = [Math]::Max([long]$state.TrendSharedCapacity, [long]$Round.Samples[0].SharedCapacity)
     $state.LiveSamples.Add([pscustomobject]@{
         Round = $Round.Number
-        Samples = $Round.Samples.ToArray()
+        Samples = $Samples
     })
     Update-VramTrend
 }
@@ -1059,7 +1071,7 @@ function Invoke-InGame {
     if ($stable -or $round.Attempts -ge 5) {
         Save-RoundSummary $round
         if ($null -ne $round.SampleUsed) {
-            Set-Status ('PUBG | 第 {0} 場 | 已保存 {1} 筆顯存讀值' -f $round.Number, $round.Samples.Count)
+            Set-Status ('PUBG | 第 {0} 場 | 已保存穩定的顯存讀值' -f $round.Number)
         }
         return
     }
