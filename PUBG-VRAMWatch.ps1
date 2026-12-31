@@ -502,18 +502,17 @@ public static extern bool SetForegroundWindow(System.IntPtr hwnd);
 public static void Watch(System.Action<uint, System.IntPtr> onWindowEvent) {
     if (showHook != System.IntPtr.Zero) return;
     const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
-    const uint EVENT_OBJECT_CREATE = 0x8000;
     const uint EVENT_OBJECT_SHOW = 0x8002;
     const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     callback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) => {
         if (objectId == 0 && childId == 0 && hwnd != System.IntPtr.Zero &&
-            (eventId == EVENT_SYSTEM_FOREGROUND || eventId == EVENT_OBJECT_CREATE ||
+            (eventId == EVENT_SYSTEM_FOREGROUND ||
              ((eventId == EVENT_OBJECT_SHOW || eventId == EVENT_OBJECT_LOCATIONCHANGE) && IsWindowVisible(hwnd))))
             onWindowEvent(eventId, hwnd);
     };
     callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(callback);
-    showHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, System.IntPtr.Zero,
+    showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, System.IntPtr.Zero,
         callback, 0, 0, WINEVENT_SKIPOWNPROCESS);
     if (showHook != System.IntPtr.Zero)
         foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
@@ -558,10 +557,10 @@ function Request-PubgForeground {
         if ([VRAMWatch.WindowFocus]::IsIconic($Handle)) {
             [void][VRAMWatch.WindowFocus]::ShowWindowAsync($Handle, 9)
         }
-        $requested = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
-        $activated = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
-        Write-PubgLaunchTrace "前景切換，HWND=$Handle，Windows 接受=$requested，已在前景=$activated"
-        Write-Diagnostic 'steam_restart' 'game_foreground_requested' @{ requested = $requested; activated = $activated }
+        $state.LaunchFocusRequested = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
+        if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) {
+            Write-PubgLaunchTrace "PUBG 已切到前景，HWND=$Handle"
+        }
     } catch {
         Write-PubgLaunchTrace ('前景切換失敗。' + $_.Exception.Message)
         Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
@@ -575,7 +574,7 @@ function Confirm-PubgLaunchWindow {
     if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { return }
     $bounds = '{0}×{1}，螢幕 {2}×{3}' -f $size[0], $size[1], $size[2], $size[3]
     if ($size[0] * 3 -lt $size[2] -and $size[1] * 3 -lt $size[3]) {
-        if ($state.LastSmallLaunchWindow -ne $Handle) {
+        if (-not $state.LastSmallLaunchWindow) {
             $state.LastSmallLaunchWindow = $Handle
             Write-PubgLaunchTrace "略過小型啟動視窗，PID=$($Game.Id)，HWND=$Handle，$bounds"
         }
@@ -593,6 +592,7 @@ function Watch-PubgLaunchWindow {
     $state.LaunchWindowHookActive = $false
     $state.LaunchTraceUntil = $null
     $state.LaunchHadFocus = $false
+    $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
     Write-PubgLaunchTrace '開始等待 PUBG 視窗顯示通知，等候上限 180 秒。'
     try {
@@ -610,15 +610,10 @@ function Watch-PubgLaunchWindow {
                 if (-not $ownerId) { return }
                 $game = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
                 if (-not $game -or $game.ProcessName -ne 'TslGame' -or $game.SessionId -ne $sessionId) { return }
-                $kind = switch ($EventId) {
-                    32768 { '建立' }
-                    32770 { '顯示' }
-                    3 { '取得焦點' }
+                if ($EventId -eq 3 -and $state.ForegroundWindow -eq $Handle -and -not $state.LaunchHadFocus) {
+                    $state.LaunchHadFocus = $true
+                    Write-PubgLaunchTrace "PUBG 取得前景焦點，HWND=$Handle"
                 }
-                if ($kind) {
-                    Write-PubgLaunchTrace "PUBG 視窗$kind，PID=$ownerId，HWND=$Handle，MainWindowHandle=$($game.MainWindowHandle)"
-                }
-                if ($EventId -eq 3 -and $state.ForegroundWindow -eq $Handle) { $state.LaunchHadFocus = $true }
                 if ($null -ne $state.LaunchUntil -and $EventId -in 32770, 32779) {
                     Confirm-PubgLaunchWindow $game $Handle
                 }
@@ -628,7 +623,6 @@ function Watch-PubgLaunchWindow {
             }
         })
         $state.LaunchWindowHookActive = $true
-        Write-PubgLaunchTrace '已註冊 Windows 視窗建立、顯示和焦點通知。'
     } catch {
         Write-PubgLaunchTrace ('無法註冊視窗顯示通知。' + $_.Exception.Message)
         Write-Diagnostic 'steam_restart' 'window_event_hook_failed' @{ message = $_.Exception.Message } -Level warn
@@ -971,6 +965,9 @@ function Update-VramTrend {
 function Invoke-SteamLifecycle {
     if ($null -ne $state.LaunchTraceUntil -and $clock.Elapsed.TotalSeconds -ge $state.LaunchTraceUntil) {
         $state.LaunchTraceUntil = $null
+        if (-not $state.LaunchHadFocus) {
+            Write-PubgLaunchTrace "觀察期結束，PUBG 視窗未在前景，HWND=$($state.ForegroundWindow)，切換請求回傳=$($state.LaunchFocusRequested)"
+        }
         [VRAMWatch.WindowFocus]::StopWatching()
     }
     if ($null -ne $state.SteamWaitUntil) {
