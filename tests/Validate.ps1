@@ -91,71 +91,39 @@ Assert-True ($null -eq $state.ArmedAt) 'Missing sample must not arm a restart'
 $state = @{ MatchCount = 0; Round = $null; LogTail = @{}; GpuPending = $false }
 $sampleCalls = 0
 $chartPoints = 0
-function Add-LiveVramSample { $script:chartPoints++ }
+function Add-LiveVramSample { param($Round, $Samples) $script:chartPoints++; $script:plotted = $Samples }
 function Read-RoundMemory {
     $script:sampleCalls++
-    $used = if ($script:sampleCalls -le 3) { 8GB } else { 10GB }
+    $used = if ($script:sampleCalls -le 3) { (7 + $script:sampleCalls) * 1GB } else { 12GB }
     [pscustomobject]@{ DedicatedUsage = $used; SharedUsage = 0 }
 }
 Invoke-InGame $game $match 0
 Invoke-InGame $game $match 59999
-Assert-Equal $sampleCalls 0 'The first sample must wait 60 seconds'
-foreach ($tick in 60000, 75000, 90000, 149999) { Invoke-InGame $game $match $tick }
-Assert-Equal $sampleCalls 3 'Three stable samples should switch to the slower cadence'
-Assert-Equal $chartPoints 0 'Do not save the round before it ends'
-Assert-True ($state.Round.NextAt -ge 150000 -and $state.Round.NextAt -le 180000) 'The long-match interval is randomized within bounds'
-foreach ($n in 1..3) { Invoke-InGame $game $match $state.Round.NextAt }
-Assert-Equal $sampleCalls 6 'Long matches can read more than five times'
-Assert-Equal $state.Round.Samples.Count 5 'Retain at most five recent readings'
-Assert-Equal $state.Round.Samples[0].DedicatedUsage 8GB 'Keep recent readings in chronological order'
-Save-RoundSummary $state.Round
-Assert-Equal $state.Round.SampleUsed 10GB 'A sustained later rise replaces the early low level'
-Assert-Equal $chartPoints 1 'Save exactly one group at the end of a round'
+Assert-Equal $sampleCalls 0 'Wait 60 seconds before sampling'
+foreach ($tick in 60000, 75000, 90000, 117999) { Invoke-InGame $game $match $tick }
+Assert-Equal $sampleCalls 3 'Collect baseline samples 15 seconds apart'
+foreach ($n in 1..2) {
+    $next = $state.Round.NextAt
+    $last = if ($n -eq 1) { 90000 } else { $previous }
+    Assert-True ($next -ge ($last + 28000) -and $next -le ($last + 33000)) 'Use about 30 seconds for supplementary samples'
+    Invoke-InGame $game $match $next
+    $previous = $next
+}
+Invoke-InGame $game $match 300000
+Assert-Equal $sampleCalls 5 'Stop after the fifth valid sample'
+Assert-Equal $chartPoints 1 'Finalize the chart only once'
+Assert-Equal $plotted.Count 5 'Keep the baseline and supplementary measurements'
+Assert-Equal $state.Round.SampleUsed 9GB 'Later samples do not change the initial mean'
 $shortMatch = $match.AddMinutes(8)
 foreach ($tick in 480000, 540000, 555000) { Invoke-InGame $game $shortMatch $tick }
 Save-RoundSummary $state.Round
-Assert-True ($null -eq $state.Round.SampleUsed) 'Two readings must be excluded'
+Assert-True ($null -eq $state.Round.SampleUsed) 'A round with fewer than three samples is omitted'
 Assert-Equal $chartPoints 1 'An incomplete round must not add a group'
 $failedMatch = $match.AddMinutes(15)
 $sampleCalls = 0
 function Read-RoundMemory { $script:sampleCalls++ }
 foreach ($tick in 900000, 960000, 1004999) { Invoke-InGame $game $failedMatch $tick }
-Assert-Equal $sampleCalls 1 'A failed read must delay the next read by 45 seconds'
+Assert-Equal $sampleCalls 1 'A failed read delays the next read by 45 seconds'
 Invoke-InGame $game $failedMatch 1005000
-Assert-Equal $sampleCalls 2 'Sampling may resume after the delay'
-$four = @{
-    Number = 99; Attempts = 5
-    Samples = @(
-        [pscustomobject]@{ DedicatedUsage = (8GB - 64MB) }
-        [pscustomobject]@{ DedicatedUsage = 8GB }
-        [pscustomobject]@{ DedicatedUsage = (8GB + 64MB) }
-        [pscustomobject]@{ DedicatedUsage = (8GB + 128MB) }
-    )
-}
-Save-RoundSummary $four
-Assert-Equal $four.SampleUsed 8GB 'An even group uses the lower middle reading without averaging'
-$plotted = @()
-function Add-LiveVramSample { param($Round,$Samples) $script:plotted = $Samples }
-$outlier = @{
-    Number = 100; Attempts = 5
-    Samples = @(
-        [pscustomobject]@{ DedicatedUsage = 8GB }
-        [pscustomobject]@{ DedicatedUsage = 12GB }
-        [pscustomobject]@{ DedicatedUsage = (8GB + 32MB) }
-        [pscustomobject]@{ DedicatedUsage = (8GB + 64MB) }
-        [pscustomobject]@{ DedicatedUsage = 2GB }
-    )
-}
-Save-RoundSummary $outlier
-Assert-Equal $plotted.Count 3 'Plot only the three retained readings'
-Assert-Equal $outlier.SampleUsed (8GB + 32MB) 'Outliers cannot influence the restart reference'
-$scattered = @{ Number = 101; Attempts = 3; Samples = @(
-    [pscustomobject]@{ DedicatedUsage = 6GB }
-    [pscustomobject]@{ DedicatedUsage = 8GB }
-    [pscustomobject]@{ DedicatedUsage = 10GB }
-) }
-$plotted = @()
-Save-RoundSummary $scattered
-Assert-Equal $plotted.Count 0 'Skip a round without three comparable readings'
-Assert-True ($null -eq $scattered.SampleUsed) 'An excluded round cannot trigger restart'
+Assert-Equal $sampleCalls 2 'Sampling resumes after the delay'
 Write-Host 'VRAMWatch validation passed.'

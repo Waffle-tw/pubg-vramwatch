@@ -801,14 +801,6 @@ function Read-RoundMemory {
     }
 }
 
-function Get-RoundRetainedSamples {
-    param($Samples)
-    if ($Samples.Count -lt 3) { return }
-    $values = @($Samples.DedicatedUsage | Sort-Object)
-    $center = [long]$values[[int][Math]::Floor(($values.Count - 1) / 2)]
-    $Samples | Where-Object { [Math]::Abs([long]$_.DedicatedUsage - $center) -le 128MB }
-}
-
 function Save-RoundSummary {
     param([hashtable]$Round)
     if ($Round.SummarySaved) { return }
@@ -822,26 +814,13 @@ function Save-RoundSummary {
         return
     }
 
-    $values = @($Round.Samples.DedicatedUsage | Sort-Object)
-    $retained = @(Get-RoundRetainedSamples $Round.Samples)
-    if ($retained.Count -lt 3) {
-        Write-Diagnostic 'vram' 'round_summary' @{
-            message = '第 {0} 場，排除偏離值後只剩 {1} 筆，略過本場' -f $Round.Number, $retained.Count
-            attempts = $Round.Attempts; valid_samples = $count; mode = $Round.Mode
-            dedicated_min_bytes = $values[0]; dedicated_max_bytes = $values[-1]
-        }
-        return
-    }
-
-    $keptValues = @($retained.DedicatedUsage | Sort-Object)
-    # Use a measured value and require a majority of retained readings at or above the threshold.
-    $Round.SampleUsed = [long]$keptValues[[int][Math]::Floor(($retained.Count - 1) / 2)]
-    Add-LiveVramSample $Round $retained
+    $baseline = @($Round.Samples | Select-Object -First 3)
+    $Round.SampleUsed = [long]($baseline | Measure-Object -Property DedicatedUsage -Average).Average
+    Add-LiveVramSample $Round $Round.Samples.ToArray()
     Write-Diagnostic 'vram' 'round_summary' @{
-        message = '第 {0} 場，已保存 {1} 筆場內實測值' -f $Round.Number, $retained.Count
-        attempts = $Round.Attempts; discarded_samples = $count - $retained.Count; mode = $Round.Mode
-        dedicated_min_bytes = $keptValues[0]; dedicated_max_bytes = $keptValues[-1]
-        restart_reference_bytes = $Round.SampleUsed
+        message = '第 {0} 場，已保存前三筆基準與 {1} 筆後段樣本' -f $Round.Number, ($count - 3)
+        attempts = $Round.Attempts; mode = $Round.Mode
+        baseline_bytes = $Round.SampleUsed
     }
 }
 
@@ -995,21 +974,25 @@ function Update-VramTrend {
                     $samples = @($group.Samples | Where-Object { $null -ne $_.$metric })
                     if (-not $samples.Count) { continue }
                     $ordered = @($samples | Sort-Object -Property $metric)
-                    $middle = [int][Math]::Floor(($ordered.Count - 1) / 2)
-                    $representative = [double]($ordered[$middle].$metric / 1GB)
+                    $initial = @($group.Samples | Select-Object -First 3 | Where-Object { $null -ne $_.$metric })
+                    $representative = if ($initial.Count -eq 3) {
+                        ($initial | Measure-Object -Property $metric -Average).Average / 1GB
+                    }
                     $trend = $chart.Series[$panelSeries.Name + 'Trend']
-                    if ($trend.Points.Count) {
+                    if ($null -ne $representative -and $trend.Points.Count) {
                         $previous = $trend.Points[$trend.Points.Count - 1].XValue
                         if ($group.Round -gt $previous + 1) {
                             $gap = $trend.Points.AddXY([double]($previous + 1), 0.0)
                             $trend.Points[$gap].IsEmpty = $true
                         }
                     }
-                    [void]$trend.Points.AddXY([double]$group.Round, $representative)
-                    if ($compact) {
+                    if ($null -ne $representative) {
+                        [void]$trend.Points.AddXY([double]$group.Round, [double]$representative)
+                    }
+                    if ($compact -and $null -ne $representative) {
                         $n = $panelSeries.Points.AddXY([double]$group.Round, $representative)
-                        $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:0.#}、最高 {3:0.#} GB' -f
-                            $group.Round, $ordered.Count, ($ordered[0].$metric / 1GB), ($ordered[-1].$metric / 1GB)
+                        $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:0.#}、最高 {3:0.#} GB｜前三筆平均 {4:0.#} GB' -f
+                            $group.Round, $ordered.Count, ($ordered[0].$metric / 1GB), ($ordered[-1].$metric / 1GB), $representative
                         continue
                     }
                     foreach ($sample in $samples) {
@@ -1223,21 +1206,20 @@ function Invoke-InGame {
     if ($round.SamplePending) { return }
     $round.Attempts++
     if ($memory) {
-        if ($round.Samples.Count -ge 5) { $round.Samples.RemoveAt(0) }
         $round.Samples.Add([pscustomobject]@{
             DedicatedUsage = $memory.DedicatedUsage; SharedUsage = $memory.SharedUsage; Time = Get-Date
             Capacity = $memory.Capacity; SharedCapacity = $memory.SharedCapacity
         })
     }
-    $retained = @(Get-RoundRetainedSamples $round.Samples)
-    $delay = if ($retained.Count -ge 3 -or $round.Attempts -ge 5) {
-        Get-Random -Minimum 60000 -Maximum 90001
-    } elseif ($memory) { 15000 }
-    else { 45000 }
-    $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
-    if ($memory -and $round.Samples.Count -ge 3) {
-        Set-Status ('PUBG | 第 {0} 場 | 目前有 {1} 筆穩定讀值' -f $round.Number, $retained.Count)
+    if ($round.Samples.Count -eq 5) {
+        Save-RoundSummary $round
+        return
     }
+
+    $delay = if (-not $memory) { 45000 }
+    elseif ($round.Samples.Count -lt 3) { 15000 }
+    else { Get-Random -Minimum 28000 -Maximum 33001 }
+    $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
 }
 
 function Invoke-RoundExit {
@@ -1278,7 +1260,7 @@ function Invoke-RoundExit {
     if ($null -eq $state.ArmedAt) {
         $state.ArmedAt = $nowMs
         Write-Diagnostic 'close_gate' 'exit_recheck_started' @{ round = $round.Number; dedicated_bytes = $used; threshold_gib = $threshold; delay_ms = 5000 }
-        Set-Status 'PUBG | 多數場內讀值達標，等待離場複查'
+        Set-Status 'PUBG | 場內基準達標，等待離場複查'
         return
     }
 
@@ -1638,7 +1620,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             Add-Type -AssemblyName Microsoft.VisualBasic
             $initial = $state.RestartGiB
             $inputValue = [Microsoft.VisualBasic.Interaction]::InputBox(
-                '本場過半有效讀值達到此門檻，並確認離場後才允許重啟。', '顯存監控重啟助手｜重啟門檻', [string]$initial)
+                '本場前三筆有效讀值的平均達到此門檻，並確認離場後才允許重啟。', '顯存監控重啟助手｜重啟門檻', [string]$initial)
             if (-not $inputValue) { return }
             $value = 0.0
             if (-not [double]::TryParse($inputValue, [Globalization.NumberStyles]::Float,
