@@ -887,8 +887,8 @@ function Show-VramTrend {
         $form.Controls.Add($saveButton)
         $saveButton.add_Click({ Save-VramTrendImage })
         $panels = @(
-            @{ Name = 'Dedicated'; Label = '專用顯存（GiB）'; Color = [Drawing.Color]::RoyalBlue; Marker = 'Circle' }
-            @{ Name = 'Shared'; Label = '共用 GPU 記憶體（GiB）'; Color = [Drawing.Color]::DarkOrange; Marker = 'Diamond' }
+            @{ Name = 'Dedicated'; Label = '專用顯存（GB）'; Color = [Drawing.Color]::RoyalBlue; Marker = 'Circle' }
+            @{ Name = 'Shared'; Label = '共用 GPU 記憶體（GB）'; Color = [Drawing.Color]::DarkOrange; Marker = 'Diamond' }
         )
         foreach ($panel in $panels) {
             $area = [Windows.Forms.DataVisualization.Charting.ChartArea]::new($panel.Name)
@@ -896,6 +896,7 @@ function Show-VramTrend {
             $area.AxisX.Title = '場次'
             $area.AxisX.Interval = 1
             $area.AxisY.Title = $panel.Label
+            $area.AxisY.LabelStyle.Format = '0.#'
             $area.AxisY.Minimum = 0
             $series = [Windows.Forms.DataVisualization.Charting.Series]::new($panel.Name)
             $chart.Series.Add($series)
@@ -989,13 +990,13 @@ function Update-VramTrend {
                         $ordered = @($samples | Sort-Object -Property $metric)
                         $middle = [int][Math]::Floor(($ordered.Count - 1) / 2)
                         $n = $panelSeries.Points.AddXY([double]$group.Round, [double]($ordered[$middle].$metric / 1GB))
-                        $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:F2}、最高 {3:F2} GiB' -f
+                        $panelSeries.Points[$n].ToolTip = '第 {0} 場｜{1} 筆｜最低 {2:0.#}、最高 {3:0.#} GB' -f
                             $group.Round, $ordered.Count, ($ordered[0].$metric / 1GB), ($ordered[-1].$metric / 1GB)
                         continue
                     }
                     foreach ($sample in $samples) {
                         $n = $panelSeries.Points.AddXY([double]$group.Round, [double]($sample.$metric / 1GB))
-                        $panelSeries.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2:F2} GiB' -f
+                        $panelSeries.Points[$n].ToolTip = '{0:HH:mm:ss}｜第 {1} 場｜{2:0.#} GB' -f
                             $sample.Time, $group.Round, ($sample.$metric / 1GB)
                     }
                 }
