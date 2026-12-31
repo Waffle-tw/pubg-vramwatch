@@ -965,7 +965,7 @@ function Update-VramTrend {
             $compact = $visibleWidth / $span -lt 18
             $labelInterval = [Math]::Max(1, [Math]::Ceiling(64 * $span / $visibleWidth))
             foreach ($panelArea in $area, $sharedArea) {
-                $panelArea.AxisX.Minimum = $first - 1
+                $panelArea.AxisX.Minimum = $first
                 $panelArea.AxisX.Maximum = $end + 1
                 $panelArea.AxisX.Interval = $labelInterval
             }
