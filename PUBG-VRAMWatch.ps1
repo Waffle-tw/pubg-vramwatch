@@ -320,10 +320,15 @@ function Open-DiagnosticLog {
 function Enable-DiagnosticLog {
     Open-DiagnosticLog
     $state.FullDiagnostics = $null -ne $state.ObservationWriter
+    $gpuStatus = if ($state.DetectedAdapter) { '已確認顯卡' }
+    elseif ($AdapterInstance -or $AdapterName) { '手動指定顯卡，等待確認' }
+    else { '自動辨識顯卡，等待首次採樣' }
     Write-Diagnostic 'assistant' 'start' @{
+        message = "開始記錄。$gpuStatus"
         observe = [bool]$Observe; threshold_gib = $state.RestartGiB
-        adapter = $AdapterInstance; adapter_name = $AdapterName
-        gpu_sample = $state.LastMemorySample
+        requested_gpu_id = $AdapterInstance; requested_gpu_name = $AdapterName
+        gpu_model = $state.DetectedAdapter.Model
+        dedicated_capacity_bytes = $state.DetectedAdapter.Capacity
     }
 }
 
@@ -780,6 +785,13 @@ function Read-RoundMemory {
         if (-not $memory) { throw 'GPU unavailable or ambiguous. Use -ListAdapters.' }
         if ($Round.Adapter -and $Round.Adapter -ne $memory.Name) { throw 'GPU adapter changed within the round.' }
         $Round.Adapter = $memory.Name
+        if ($state.DetectedAdapter.Name -ne $memory.Name) {
+            $state.DetectedAdapter = @{ Name = $memory.Name; Model = $memory.Model; Capacity = $memory.Capacity }
+            $selection = if ($AdapterInstance -or $AdapterName) { '已確認指定顯卡' } else { '已自動辨識顯卡' }
+            Write-Diagnostic 'vram' 'adapter_detected' @{
+                message = $selection; gpu_model = $memory.Model; dedicated_capacity_bytes = $memory.Capacity
+            }
+        }
         if ($memory.Capacity -gt 0) { $state.RestartReferenceGiB = $memory.Capacity * 0.8 / 1GB }
         $state.LastMemorySample = [ordered]@{
             dedicated_bytes = $memory.DedicatedUsage; shared_bytes = $memory.SharedUsage
@@ -1361,7 +1373,7 @@ $state = @{
     GameId = $null; GameStarted = $null; GameProcess = $null
     GpuWork = $null; GpuRunspace = $null; GpuPending = $false; SampleEpoch = 0L
     LogTail = @{}
-    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null
+    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null; DetectedAdapter = $null
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
