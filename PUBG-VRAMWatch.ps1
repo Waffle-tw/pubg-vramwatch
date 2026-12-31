@@ -499,17 +499,21 @@ public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetForegroundWindow(System.IntPtr hwnd);
 
-public static void Watch(System.Action<uint, System.IntPtr> onWindowEvent) {
+public static void Watch(System.Action<uint, System.IntPtr, uint> onWindowEvent) {
     if (showHook != System.IntPtr.Zero) return;
     const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     const uint EVENT_OBJECT_SHOW = 0x8002;
     const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     callback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) => {
-        if (objectId == 0 && childId == 0 && hwnd != System.IntPtr.Zero &&
-            (eventId == EVENT_SYSTEM_FOREGROUND ||
-             ((eventId == EVENT_OBJECT_SHOW || eventId == EVENT_OBJECT_LOCATIONCHANGE) && IsWindowVisible(hwnd))))
-            onWindowEvent(eventId, hwnd);
+        if (objectId != 0 || childId != 0 || hwnd == System.IntPtr.Zero) return;
+        if (eventId == EVENT_SYSTEM_FOREGROUND) {
+            onWindowEvent(eventId, hwnd, 0);
+        } else if ((eventId == EVENT_OBJECT_SHOW || eventId == EVENT_OBJECT_LOCATIONCHANGE) &&
+                   IsWindowVisible(hwnd)) {
+            uint ownerId = GetTopLevelWindowProcess(hwnd);
+            if (ownerId != 0) onWindowEvent(eventId, hwnd, ownerId);
+        }
     };
     callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(callback);
     showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, System.IntPtr.Zero,
@@ -597,24 +601,22 @@ function Watch-PubgLaunchWindow {
     Write-PubgLaunchTrace '開始等待 PUBG 視窗顯示通知，等候上限 180 秒。'
     try {
         Initialize-PubgWindowEvents
-        [VRAMWatch.WindowFocus]::Watch([Action[uint32,IntPtr]]{
-            param([uint32]$EventId, [IntPtr]$Handle)
+        [VRAMWatch.WindowFocus]::Watch([Action[uint32,IntPtr,uint32]]{
+            param([uint32]$EventId, [IntPtr]$Handle, [uint32]$OwnerId)
             try {
-                if ($null -eq $state.LaunchUntil -and $null -eq $state.LaunchTraceUntil) { return }
-                if ($EventId -eq 3 -and $state.ForegroundWindow -and $state.ForegroundWindow -ne $Handle -and
-                    $state.LaunchHadFocus) {
-                    $state.LaunchHadFocus = $false
-                    Write-PubgLaunchTrace "PUBG 視窗失去焦點，PUBG HWND=$($state.ForegroundWindow)，新前景 HWND=$Handle"
+                if ($EventId -eq 3) {
+                    if (-not $state.ForegroundWindow) { return }
+                    $hasFocus = $state.ForegroundWindow -eq $Handle
+                    if ($hasFocus -eq $state.LaunchHadFocus) { return }
+                    $state.LaunchHadFocus = $hasFocus
+                    if ($hasFocus) { Write-PubgLaunchTrace "PUBG 取得前景焦點，HWND=$Handle" }
+                    else { Write-PubgLaunchTrace "PUBG 視窗失去焦點，PUBG HWND=$($state.ForegroundWindow)，新前景 HWND=$Handle" }
+                    return
                 }
-                $ownerId = [VRAMWatch.WindowFocus]::GetTopLevelWindowProcess($Handle)
-                if (-not $ownerId) { return }
-                $game = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
-                if (-not $game -or $game.ProcessName -ne 'TslGame' -or $game.SessionId -ne $sessionId) { return }
-                if ($EventId -eq 3 -and $state.ForegroundWindow -eq $Handle -and -not $state.LaunchHadFocus) {
-                    $state.LaunchHadFocus = $true
-                    Write-PubgLaunchTrace "PUBG 取得前景焦點，HWND=$Handle"
-                }
-                if ($null -ne $state.LaunchUntil -and $EventId -in 32770, 32779) {
+
+                if ($null -eq $state.LaunchUntil -or $state.ForegroundWindow -eq $Handle) { return }
+                $game = Get-Process -Id $OwnerId -ErrorAction SilentlyContinue
+                if ($game -and $game.ProcessName -eq 'TslGame' -and $game.SessionId -eq $sessionId) {
                     Confirm-PubgLaunchWindow $game $Handle
                 }
             } catch {
