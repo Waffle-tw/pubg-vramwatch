@@ -531,24 +531,14 @@ function Request-PubgForeground {
     param([IntPtr]$Handle)
     try {
         Initialize-PubgWindowEvents
-        if (-not [VRAMWatch.WindowFocus]::IsWindowVisible($Handle)) {
-            Write-PubgLaunchTrace "視窗已不可見，HWND=$Handle"
-            return
-        }
-        if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) {
-            Write-PubgLaunchTrace "PUBG 已在前景，HWND=$Handle"
-            return
-        }
+        if (-not [VRAMWatch.WindowFocus]::IsWindowVisible($Handle) -or
+            [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) { return }
         if ([VRAMWatch.WindowFocus]::IsIconic($Handle)) {
             [void][VRAMWatch.WindowFocus]::ShowWindowAsync($Handle, 9)
         }
         $state.LaunchFocusRequested = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
-        if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) {
-            Write-PubgLaunchTrace "PUBG 已切到前景，HWND=$Handle"
-        }
     } catch {
         Write-PubgLaunchTrace ('前景切換失敗。' + $_.Exception.Message)
-        Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
     }
 }
 
@@ -566,13 +556,13 @@ function Confirm-PubgLaunchWindow {
         }
         return
     }
-    Write-PubgLaunchTrace "接受遊戲視窗，PID=$($Game.Id)，HWND=$Handle，$bounds"
     $state.LaunchWindowGame = $Game
     Stop-PubgLaunchWindowWatch
     Request-PubgForeground $Handle
-    if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -ne $Handle) {
-        Write-PubgLaunchTrace "切換後尚未確認在前景，HWND=$Handle，Windows 回傳=$($state.LaunchFocusRequested)"
-    }
+    $focus = if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) { '已在前景' }
+    elseif ($null -ne $state.LaunchFocusRequested) { "尚未確認在前景，切換請求回傳=$($state.LaunchFocusRequested)" }
+    else { '尚未確認在前景' }
+    Write-PubgLaunchTrace "確認 PUBG 主視窗，PID=$($Game.Id)，HWND=$Handle，$bounds，$focus"
 }
 
 function Stop-PubgLaunchWindowWatch {
@@ -642,7 +632,6 @@ function Watch-PubgLaunchWindow {
 
 function Start-PubgThroughSteam {
     $state.LaunchError = $true
-    if (-not $state.RestartAttempt) { Write-Diagnostic 'steam_restart' 'launch_requested' @{ app_id = 578080 } }
     $state.ForegroundWindow = $null
     $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
     Watch-PubgLaunchWindow
@@ -1034,7 +1023,6 @@ function Invoke-SteamLifecycle {
             if ($state.RestartAttempt) {
                 Set-RestartStage 'game_window' 'Restart completed. PUBG game window detected' 'completed'
             } else {
-                Write-Diagnostic 'steam_restart' 'game_window' @{ running = $launchSteam.Running }
                 Set-Status 'PUBG | Game window detected'
             }
         } elseif ($clock.Elapsed.TotalSeconds -ge $state.LaunchUntil) {
@@ -1090,7 +1078,9 @@ function Invoke-Monitor {
     if ($newGame -or -not $state.DiagnosticOpen) {
         Complete-GameDiagnostic 'game_process_changed'
         $state.DiagnosticOpen = $true
-        Write-Diagnostic 'play_state' 'session_start' @{ game_pid = $game.Id; threshold_gib = $state.RestartGiB }
+        if ($state.LaunchWindowGame.Id -ne $game.Id) {
+            Write-Diagnostic 'play_state' 'session_start' @{ game_pid = $game.Id; threshold_gib = $state.RestartGiB }
+        }
     }
     if ($newGame) {
         $state.Round = $null
