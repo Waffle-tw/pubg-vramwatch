@@ -326,7 +326,7 @@ function Enable-DiagnosticLog {
     Write-Diagnostic 'assistant' 'start' @{
         message = "開始記錄。$gpuStatus"
         observe = [bool]$Observe; threshold_gib = $state.RestartGiB
-        requested_gpu_id = $AdapterInstance; requested_gpu_name = $AdapterName
+        requested_gpu_name = $AdapterName
         gpu_model = $state.DetectedAdapter.Model
         dedicated_capacity_bytes = $state.DetectedAdapter.Capacity
     }
@@ -349,7 +349,15 @@ $diagnosticLabels = @{
     platform_detected = '確認顯存平台'; stutter_marked = '卡頓標記'
     restart_status = 'Steam 重啟狀態'
     round_summary = '已記錄逐場顯存'; gpu_query_failed = '顯卡計數器讀取失敗'
-    restart_cancelled = '取消重啟'
+    restart_cancelled = '取消重啟'; session_end = '本次遊玩結束'
+    threshold_changed = '已更新重啟門檻'; launch_request_failed = 'Steam 啟動請求失敗'
+    game_log_read_resumed = '已恢復讀取遊戲日誌'; restart_skipped = '本場不重啟'
+    exit_recheck_started = '等待離場複查'; close_skipped = '略過關閉遊戲'
+}
+
+$diagnosticCategories = @{
+    assistant = '助手'; play_state = '遊戲'; vram = '顯存'
+    close_gate = '重啟'; steam_restart = '啟動'
 }
 
 function Write-Diagnostic {
@@ -386,8 +394,9 @@ function Write-Diagnostic {
         if ($value -match '[\s="|\\]') { $value = ConvertTo-Json -InputObject $value -Compress }
         '{0}={1}' -f $key, $value
     }
-    $line = '[{0:yyyy-MM-dd HH:mm:ss.fff zzz}] [{1}] [{2}.{3}] {4}' -f
-        (Get-Date), $Level.ToUpperInvariant(), $Block, $Kind, $message
+    $category = if ($Level -eq 'info') { $diagnosticCategories[$Block] } else { "$Block.$Kind" }
+    $line = '[{0:yyyy-MM-dd HH:mm:ss.fff zzz}] [{1}] [{2}] {3}' -f
+        (Get-Date), $Level.ToUpperInvariant(), $category, $message
     if ($details) { $line += ' | ' + ($details -join '  ') }
     if ($Observe) { try { [Console]::WriteLine($line) } catch {} }
     if (-not $Startup -and -not $state.FullDiagnostics) { return }
@@ -597,11 +606,10 @@ function Confirm-PubgLaunchWindow {
     if ($Handle -eq [IntPtr]::Zero -or $Game.MainWindowHandle -ne $Handle) { return }
     $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($Handle)
     if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { return }
-    $bounds = '{0}×{1}，螢幕 {2}×{3}' -f $size[0], $size[1], $size[2], $size[3]
     if ($size[0] * 3 -lt $size[2] -and $size[1] * 3 -lt $size[3]) {
         if (-not $state.LastSmallLaunchWindow) {
             $state.LastSmallLaunchWindow = $Handle
-            Write-PubgLaunchTrace "略過小型啟動視窗，PID=$($Game.Id)，HWND=$Handle，$bounds"
+            Write-PubgLaunchTrace '已略過小型啟動畫面。'
         }
         return
     }
@@ -611,7 +619,8 @@ function Confirm-PubgLaunchWindow {
     $focus = if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) { '已在前景' }
     elseif ($null -ne $state.LaunchFocusRequested) { "尚未確認在前景，切換請求回傳=$($state.LaunchFocusRequested)" }
     else { '尚未確認在前景' }
-    Write-PubgLaunchTrace "確認 PUBG 主視窗，PID=$($Game.Id)，HWND=$Handle，$bounds，$focus"
+    $windowInfo = if ($focus -eq '已在前景') { '' } else { "，HWND=$Handle" }
+    Write-PubgLaunchTrace "確認 PUBG 主視窗，$($size[0])×$($size[1])，$focus$windowInfo"
     if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -ne $Handle) {
         try { Start-PubgLaunchFocusRetry $Game $Handle }
         catch {
@@ -795,7 +804,7 @@ function Read-RoundMemory {
         if ($memory.Capacity -gt 0) { $state.RestartReferenceGiB = $memory.Capacity * 0.8 / 1GB }
         $state.LastMemorySample = [ordered]@{
             dedicated_bytes = $memory.DedicatedUsage; shared_bytes = $memory.SharedUsage
-            sample_ms = $clock.ElapsedMilliseconds; adapter = $memory.Name; round = $Round.Number
+            sample_ms = $clock.ElapsedMilliseconds; round = $Round.Number
         }
         return $memory
     } catch {
