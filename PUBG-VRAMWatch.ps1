@@ -445,6 +445,7 @@ private delegate void WindowEvent(System.IntPtr hook, uint eventId, System.IntPt
 private static WindowEvent callback;
 private static System.Runtime.InteropServices.GCHandle callbackRoot;
 private static System.IntPtr showHook;
+private static System.IntPtr foregroundHook;
 
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
 private static extern System.IntPtr SetWinEventHook(uint firstEvent, uint lastEvent,
@@ -474,30 +475,40 @@ public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetForegroundWindow(System.IntPtr hwnd);
 
-public static void Watch(System.Action<System.IntPtr> onShow) {
+public static void Watch(System.Action<uint, System.IntPtr> onWindowEvent) {
     if (showHook != System.IntPtr.Zero) return;
-    callback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) => {
-        if (objectId == 0 && childId == 0 && hwnd != System.IntPtr.Zero && IsWindowVisible(hwnd))
-            onShow(hwnd);
-    };
-    callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(callback);
+    const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    const uint EVENT_OBJECT_CREATE = 0x8000;
     const uint EVENT_OBJECT_SHOW = 0x8002;
     const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
-    showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, System.IntPtr.Zero,
+    callback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) => {
+        if (objectId == 0 && childId == 0 && hwnd != System.IntPtr.Zero &&
+            (eventId == EVENT_SYSTEM_FOREGROUND || eventId == EVENT_OBJECT_CREATE ||
+             (eventId == EVENT_OBJECT_SHOW && IsWindowVisible(hwnd))))
+            onWindowEvent(eventId, hwnd);
+    };
+    callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(callback);
+    showHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, System.IntPtr.Zero,
         callback, 0, 0, WINEVENT_SKIPOWNPROCESS);
-    if (showHook == System.IntPtr.Zero) {
+    if (showHook != System.IntPtr.Zero)
+        foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            System.IntPtr.Zero, callback, 0, 0, 0);
+    if (showHook == System.IntPtr.Zero || foregroundHook == System.IntPtr.Zero) {
         int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-        callbackRoot.Free();
-        callback = null;
+        StopWatching();
         throw new System.ComponentModel.Win32Exception(error);
     }
 }
 
 public static void StopWatching() {
-    if (showHook == System.IntPtr.Zero || !UnhookWinEvent(showHook)) return;
-    showHook = System.IntPtr.Zero;
-    callbackRoot.Free();
-    callback = null;
+    if (foregroundHook != System.IntPtr.Zero && UnhookWinEvent(foregroundHook))
+        foregroundHook = System.IntPtr.Zero;
+    if (showHook != System.IntPtr.Zero && UnhookWinEvent(showHook))
+        showHook = System.IntPtr.Zero;
+    if (showHook == System.IntPtr.Zero && foregroundHook == System.IntPtr.Zero && callbackRoot.IsAllocated) {
+        callbackRoot.Free();
+        callback = null;
+    }
 }
 '@
 }
@@ -535,28 +546,43 @@ function Request-PubgForeground {
 function Watch-PubgLaunchWindow {
     $state.LaunchWindowGame = $null
     $state.LaunchWindowHookActive = $false
+    $state.LaunchTraceUntil = $null
+    $state.LaunchHadFocus = $false
     Write-PubgLaunchTrace '開始等待 PUBG 視窗顯示通知，等候上限 180 秒。'
     try {
         Initialize-PubgWindowEvents
-        [VRAMWatch.WindowFocus]::Watch([Action[IntPtr]]{
-            param([IntPtr]$Handle)
+        [VRAMWatch.WindowFocus]::Watch([Action[uint32,IntPtr]]{
+            param([uint32]$EventId, [IntPtr]$Handle)
             try {
-                if ($null -eq $state.LaunchUntil -or $state.ForegroundWindow -eq $Handle) { return }
+                if ($null -eq $state.LaunchUntil -and $null -eq $state.LaunchTraceUntil) { return }
+                if ($EventId -eq 3 -and $state.ForegroundWindow -and $state.ForegroundWindow -ne $Handle -and
+                    $state.LaunchHadFocus) {
+                    $state.LaunchHadFocus = $false
+                    Write-PubgLaunchTrace "PUBG 視窗失去焦點，PUBG HWND=$($state.ForegroundWindow)，新前景 HWND=$Handle"
+                }
                 $ownerId = [VRAMWatch.WindowFocus]::GetTopLevelWindowProcess($Handle)
                 if (-not $ownerId) { return }
                 $game = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
                 if (-not $game -or $game.ProcessName -ne 'TslGame' -or $game.SessionId -ne $sessionId) { return }
-                Write-PubgLaunchTrace "收到 PUBG 視窗顯示通知，PID=$ownerId，HWND=$Handle，MainWindowHandle=$($game.MainWindowHandle)"
+                $kind = switch ($EventId) {
+                    32768 { '建立' }
+                    32770 { '顯示' }
+                    3 { '取得焦點' }
+                }
+                Write-PubgLaunchTrace "PUBG 視窗$kind，PID=$ownerId，HWND=$Handle，MainWindowHandle=$($game.MainWindowHandle)"
+                if ($EventId -eq 3 -and $state.ForegroundWindow -eq $Handle) { $state.LaunchHadFocus = $true }
+                if ($EventId -ne 32770 -or $null -eq $state.LaunchUntil -or $state.ForegroundWindow -eq $Handle) { return }
                 $state.LaunchWindowGame = $game
                 $state.ForegroundWindow = $Handle
                 Request-PubgForeground $Handle
+                $state.LaunchHadFocus = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
             } catch {
                 Write-PubgLaunchTrace ('視窗事件處理失敗。' + $_.Exception.Message)
                 Write-Diagnostic 'steam_restart' 'game_foreground_failed' @{ message = $_.Exception.Message } -Level warn
             }
         })
         $state.LaunchWindowHookActive = $true
-        Write-PubgLaunchTrace '已註冊 Windows 視窗顯示通知。'
+        Write-PubgLaunchTrace '已註冊 Windows 視窗建立、顯示和焦點通知。'
     } catch {
         Write-PubgLaunchTrace ('無法註冊視窗顯示通知。' + $_.Exception.Message)
         Write-Diagnostic 'steam_restart' 'window_event_hook_failed' @{ message = $_.Exception.Message } -Level warn
@@ -897,6 +923,10 @@ function Update-VramTrend {
 }
 
 function Invoke-SteamLifecycle {
+    if ($null -ne $state.LaunchTraceUntil -and $clock.Elapsed.TotalSeconds -ge $state.LaunchTraceUntil) {
+        $state.LaunchTraceUntil = $null
+        [VRAMWatch.WindowFocus]::StopWatching()
+    }
     if ($null -ne $state.SteamWaitUntil) {
         $now = $clock.Elapsed.TotalSeconds
         $steamState = Get-SteamPubgState
@@ -954,7 +984,7 @@ function Invoke-SteamLifecycle {
         if ($launchGame -and $launchGame.HasExited) { $launchGame = $null }
         if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
-            if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
+            if ($state.LaunchWindowHookActive) { $state.LaunchTraceUntil = $clock.Elapsed.TotalSeconds + 10 }
             if ($state.RestartAttempt) {
                 Set-RestartStage 'game_window' 'Restart completed. PUBG game window detected' 'completed'
             } else {
@@ -999,7 +1029,7 @@ function Invoke-Monitor {
             Set-Status 'PUBG | Steam 正在更新遊戲'
             return
         }
-        if ($LaunchWithSteam -and $state.GameId -and $steamRunning -eq 0) {
+        if ($LaunchWithSteam -and -not $Portable -and $state.GameId -and $steamRunning -eq 0) {
             $context.ExitThread()
             return
         }
@@ -1220,7 +1250,7 @@ $state = @{
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
-    LaunchWindowGame = $null; LaunchWindowHookActive = $false
+    LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchTraceUntil = $null; LaunchHadFocus = $false
     FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null
@@ -1616,6 +1646,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
                 $state.SteamWaitUntil = $null
                 $state.SteamReadyAt = $null
                 $state.LaunchUntil = $null
+                $state.LaunchTraceUntil = $null
                 if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
                 $state.ClosingGame = $null
                 Set-RestartStage $state.RestartAttempt.Stage $_.Exception.Message 'failed'
