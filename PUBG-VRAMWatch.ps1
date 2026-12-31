@@ -787,9 +787,9 @@ function Read-RoundMemory {
         $Round.Adapter = $memory.Name
         if ($state.DetectedAdapter.Name -ne $memory.Name) {
             $state.DetectedAdapter = @{ Name = $memory.Name; Model = $memory.Model; Capacity = $memory.Capacity }
-            $selection = if ($AdapterInstance -or $AdapterName) { '已確認指定顯卡' } else { '已自動辨識顯卡' }
+            $selection = if ($AdapterInstance -or $AdapterName) { '已確認指定顯卡' } else { '已自動辨識遊玩顯卡' }
             Write-Diagnostic 'vram' 'adapter_detected' @{
-                message = $selection; gpu_model = $memory.Model; dedicated_capacity_bytes = $memory.Capacity
+                message = ('{0}：{1}' -f $selection, $memory.Model); dedicated_capacity_bytes = $memory.Capacity
             }
         }
         if ($memory.Capacity -gt 0) { $state.RestartReferenceGiB = $memory.Capacity * 0.8 / 1GB }
