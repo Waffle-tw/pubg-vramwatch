@@ -574,6 +574,7 @@ function Request-PubgForeground {
 function Confirm-PubgLaunchWindow {
     param($Game, [IntPtr]$Handle)
     if ($state.LaunchWindowGame -and $state.ForegroundWindow -eq $Handle) { return }
+    if ($Handle -eq [IntPtr]::Zero -or $Game.MainWindowHandle -ne $Handle) { return }
     $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($Handle)
     if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { return }
     $bounds = '{0}×{1}，螢幕 {2}×{3}' -f $size[0], $size[1], $size[2], $size[3]
