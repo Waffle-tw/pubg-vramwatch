@@ -683,6 +683,14 @@ function Read-RoundMemory {
     }
 }
 
+function Get-RoundRetainedSamples {
+    param($Samples)
+    if ($Samples.Count -lt 3) { return }
+    $values = @($Samples.DedicatedUsage | Sort-Object)
+    $center = [long]$values[[int][Math]::Floor(($values.Count - 1) / 2)]
+    $Samples | Where-Object { [Math]::Abs([long]$_.DedicatedUsage - $center) -le 128MB }
+}
+
 function Save-RoundSummary {
     param([hashtable]$Round)
     if ($Round.SummarySaved) { return }
@@ -697,8 +705,7 @@ function Save-RoundSummary {
     }
 
     $values = @($Round.Samples.DedicatedUsage | Sort-Object)
-    $center = [long]$values[[int][Math]::Floor(($count - 1) / 2)]
-    $retained = @($Round.Samples | Where-Object { [Math]::Abs([long]$_.DedicatedUsage - $center) -le 128MB })
+    $retained = @(Get-RoundRetainedSamples $Round.Samples)
     if ($retained.Count -lt 3) {
         Write-Diagnostic 'vram' 'round_summary' @{
             message = '第 {0} 場，排除偏離值後只剩 {1} 筆，略過本場' -f $Round.Number, $retained.Count
@@ -1057,26 +1064,22 @@ function Invoke-InGame {
     $round.SamplePending = $state.GpuPending
     if ($round.SamplePending) { return }
     $round.Attempts++
-    $stable = $false
     if ($memory) {
+        if ($round.Samples.Count -ge 5) { $round.Samples.RemoveAt(0) }
         $round.Samples.Add([pscustomobject]@{
             DedicatedUsage = $memory.DedicatedUsage; SharedUsage = $memory.SharedUsage; Time = Get-Date
             Capacity = $memory.Capacity; SharedCapacity = $memory.SharedCapacity
         })
-        if ($round.Samples.Count -ge 3) {
-            $dedicated = $round.Samples | Measure-Object -Property DedicatedUsage -Minimum -Maximum
-            $stable = ($dedicated.Maximum - $dedicated.Minimum) -le 128MB
-        }
     }
-    if ($stable -or $round.Attempts -ge 5) {
-        Save-RoundSummary $round
-        if ($null -ne $round.SampleUsed) {
-            Set-Status ('PUBG | 第 {0} 場 | 已保存穩定的顯存讀值' -f $round.Number)
-        }
-        return
-    }
-    $delay = if ($memory) { 15000 } else { 45000 }
+    $retained = @(Get-RoundRetainedSamples $round.Samples)
+    $delay = if ($retained.Count -ge 3 -or $round.Attempts -ge 5) {
+        Get-Random -Minimum 60000 -Maximum 90001
+    } elseif ($memory) { 15000 }
+    else { 45000 }
     $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
+    if ($memory -and $round.Samples.Count -ge 3) {
+        Set-Status ('PUBG | 第 {0} 場 | 目前有 {1} 筆穩定讀值' -f $round.Number, $retained.Count)
+    }
 }
 
 function Invoke-RoundExit {

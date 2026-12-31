@@ -94,34 +94,28 @@ $chartPoints = 0
 function Add-LiveVramSample { $script:chartPoints++ }
 function Read-RoundMemory {
     $script:sampleCalls++
-    [pscustomobject]@{ DedicatedUsage = (8GB + $script:sampleCalls * 70MB); SharedUsage = 0 }
+    $used = if ($script:sampleCalls -le 3) { 8GB } else { 10GB }
+    [pscustomobject]@{ DedicatedUsage = $used; SharedUsage = 0 }
 }
 Invoke-InGame $game $match 0
 Invoke-InGame $game $match 59999
 Assert-Equal $sampleCalls 0 'The first sample must wait 60 seconds'
-foreach ($tick in 60000, 75000, 90000, 105000, 120000, 150000) { Invoke-InGame $game $match $tick }
-Assert-Equal $sampleCalls 5 'A long round must stop after five reads'
-Assert-Equal $state.Round.SampleUsed (8GB + 210MB) 'Use a measured middle value'
-Assert-Equal $chartPoints 1 'Only one chart group per round'
-$newMatch = $match.AddMinutes(5)
-foreach ($tick in 300000, 360000, 375000, 390000) { Invoke-InGame $game $newMatch $tick }
+foreach ($tick in 60000, 75000, 90000, 149999) { Invoke-InGame $game $match $tick }
+Assert-Equal $sampleCalls 3 'Three stable samples should switch to the slower cadence'
+Assert-Equal $chartPoints 0 'Do not save the round before it ends'
+Assert-True ($state.Round.NextAt -ge 150000 -and $state.Round.NextAt -le 180000) 'The long-match interval is randomized within bounds'
+foreach ($n in 1..3) { Invoke-InGame $game $match $state.Round.NextAt }
+Assert-Equal $sampleCalls 6 'Long matches can read more than five times'
+Assert-Equal $state.Round.Samples.Count 5 'Retain at most five recent readings'
+Assert-Equal $state.Round.Samples[0].DedicatedUsage 8GB 'Keep recent readings in chronological order'
 Save-RoundSummary $state.Round
-Assert-Equal $state.Round.SampleUsed (8GB + 490MB) 'Three readings are enough to save a round'
-Assert-Equal $chartPoints 2 'Closing a round with three samples adds one group'
+Assert-Equal $state.Round.SampleUsed 10GB 'A sustained later rise replaces the early low level'
+Assert-Equal $chartPoints 1 'Save exactly one group at the end of a round'
 $shortMatch = $match.AddMinutes(8)
 foreach ($tick in 480000, 540000, 555000) { Invoke-InGame $game $shortMatch $tick }
 Save-RoundSummary $state.Round
 Assert-True ($null -eq $state.Round.SampleUsed) 'Two readings must be excluded'
-Assert-Equal $chartPoints 2 'An incomplete round must not add a group'
-$stableMatch = $match.AddMinutes(10)
-$sampleCalls = 0
-function Read-RoundMemory {
-    $script:sampleCalls++
-    [pscustomobject]@{ DedicatedUsage = 9GB + ($script:sampleCalls * 16MB); SharedUsage = 0 }
-}
-foreach ($tick in 600000, 660000, 675000, 690000, 705000) { Invoke-InGame $game $stableMatch $tick }
-Assert-Equal $sampleCalls 3 'Stop once the readings stabilize'
-Assert-Equal $state.Round.SampleUsed (9GB + 32MB) 'Use the stable group median'
+Assert-Equal $chartPoints 1 'An incomplete round must not add a group'
 $failedMatch = $match.AddMinutes(15)
 $sampleCalls = 0
 function Read-RoundMemory { $script:sampleCalls++ }
