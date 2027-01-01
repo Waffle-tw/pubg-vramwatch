@@ -9,6 +9,8 @@ param(
     [switch]$LaunchWithSteam,
     [Parameter(DontShow)]
     [string]$PackagedRoot,
+    [Parameter(DontShow)]
+    [switch]$PackagedSelfTest,
     [ValidatePattern('^[a-zA-Z0-9_]+$')]
     [string]$AdapterInstance,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9 ._()-]*$')]
@@ -1394,7 +1396,8 @@ if ($Check) {
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$mutex = New-Object Threading.Mutex -ArgumentList $false,'Local\PUBG-VRAM-Guardian'
+$mutexName = if ($PackagedSelfTest) { "Local\PUBG-VRAMWatch-Check-$PID" } else { 'Local\PUBG-VRAM-Guardian' }
+$mutex = New-Object Threading.Mutex -ArgumentList $false,$mutexName
 $ownsMutex = $false
 try {
     try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
@@ -1705,6 +1708,12 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     })
     $exitItem = $menu.Items.Add('退出顯存監控重啟助手')
     $tray.ContextMenuStrip = $menu
+    if ($PackagedSelfTest) {
+        Initialize-PubgWindowEvents
+        if (-not $Observe) { Show-VramTrend -Hidden }
+        Write-Output 'VRAMWatch startup initialized.'
+        return
+    }
     $tray.Visible = $true
     Set-Status 'PUBG | Starting'
 
