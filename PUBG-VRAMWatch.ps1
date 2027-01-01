@@ -773,6 +773,7 @@ function Start-PubgFocusDebug {
     $watch = @{
         Game = $Game; Handle = $Handle; Started = $clock.ElapsedMilliseconds
         LastInput = [VRAMWatch.WindowFocus]::ReadLastInputTick(); InputLogged = $false
+        NextAttempt = 0L; Attempts = 0
     }
     $initial = Get-PubgFocusDebugState $watch
     $watch.Last = $initial.Text
@@ -820,7 +821,24 @@ function Start-PubgFocusDebug {
                 Stop-PubgLaunchFocusTimer
                 return
             }
-            Write-PubgStartupWindowSnapshot -Enforce -MainHandle $watch.Handle
+            Write-PubgStartupWindowSnapshot -Enforce
+            $now = $clock.ElapsedMilliseconds
+            if (-not $state.InspectAllWindows -and $null -eq $watch.FirstForegroundSeconds -and
+                $now -ge $watch.NextAttempt -and
+                [VRAMWatch.WindowFocus]::GetWindowProcessId($watch.Handle) -eq $watch.Game.Id -and
+                [VRAMWatch.WindowFocus]::IsWindowVisible($watch.Handle) -and
+                -not [VRAMWatch.WindowFocus]::IsIconic($watch.Handle)) {
+                $watch.NextAttempt = $now + 2000
+                $watch.Attempts++
+                $state.LaunchFocusRequested = $null
+                Request-PubgForeground $watch.Handle
+                $after = [VRAMWatch.WindowFocus]::GetForegroundWindow()
+                Write-PubgLaunchTrace "前景輪巡 #$($watch.Attempts)，切換前=$($snapshot.Foreground)，請求回傳=$($state.LaunchFocusRequested)，切換後=$after"
+                if ($after -eq $watch.Handle) {
+                    $watch.FirstForegroundSeconds = ($clock.ElapsedMilliseconds - $watch.Started) / 1000
+                    Write-PubgLaunchTrace ('PUBG 首次取得前景：+{0:0.000} 秒' -f $watch.FirstForegroundSeconds)
+                }
+            }
         } catch {
             Stop-PubgLaunchFocusTimer
             Write-PubgLaunchTrace ('前景診斷失敗。' + $_.Exception.Message) -Level error
@@ -954,40 +972,6 @@ function Start-PubgLaunchFocusRetry {
     $state.LaunchFocusTimer.Start()
 }
 
-function Hide-PubgPictureSplash {
-    param($Game, [IntPtr]$MainHandle)
-    $pending = [IntPtr]::Zero
-    foreach ($window in [VRAMWatch.WindowFocus]::ReadVisibleWindows()) {
-        $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($window)
-        if ($ownerId -ne $Game.Id) {
-            if (Test-PubgStartupDialog $window) {
-                Write-PubgLaunchTrace "啟動視窗分類：BattlEye 小框，HWND=$window"
-            }
-            continue
-        }
-
-        $class = [VRAMWatch.WindowFocus]::ReadWindowClass($window)
-        if ($window -eq $MainHandle) {
-            Write-PubgLaunchTrace "啟動視窗分類：PUBG 主畫面，HWND=$window，類別=$class"
-            continue
-        }
-        if ($class -ne 'SplashScreenClass') {
-            Write-PubgLaunchTrace "啟動視窗分類：PUBG 其他視窗，HWND=$window，類別=$class"
-            continue
-        }
-
-        if ($state.LaunchSplashHidden.Add($window) -and
-            [VRAMWatch.WindowFocus]::GetWindowProcessId($window) -eq $Game.Id) {
-            $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($window, 0) # SW_HIDE
-            Write-PubgLaunchTrace "送出 PUBG 圖片小窗隱藏請求，HWND=$window，請求回傳=$sent"
-            if ($sent) { $pending = $window }
-        } elseif ([VRAMWatch.WindowFocus]::IsWindowVisible($window)) {
-            $pending = $window
-        }
-    }
-    return $pending
-}
-
 function Confirm-PubgLaunchWindow {
     param($Game, [IntPtr]$Handle)
     if ([VRAMWatch.WindowFocus]::GetWindowProcessId($Handle) -ne $Game.Id -or
@@ -1002,37 +986,21 @@ function Confirm-PubgLaunchWindow {
         }
         return
     }
+    if ($Observe -and [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -ne 'UnrealWindow') { return }
     if (-not $state.LaunchVisibleWindows.Add($Handle)) { return }
     if (-not $state.LaunchWindowGame) { $state.LaunchWindowTimer.Start() }
     $state.LaunchWindowGame = $Game
     Stop-PubgLaunchFocusTimer
     $state.LaunchFocusRequested = $null
-    if ($Observe -and $state.InspectAllWindows) {
-        Write-PubgLaunchTrace "視窗盤點期間確認 PUBG 主視窗，HWND=$Handle"
-        Write-PubgStartupWindowSnapshot -Refresh
+    if ($Observe) {
+        Write-PubgLaunchTrace "確認 PUBG 主視窗，HWND=$Handle，尺寸=$($size[0])×$($size[1])"
+        Stop-PubgLaunchWindowWatch
+        Start-PubgFocusDebug $Game $Handle
         return
-    }
-    $pictureSplash = [IntPtr]::Zero
-    if ($Observe -and [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -eq 'UnrealWindow') {
-        $pictureSplash = Hide-PubgPictureSplash $Game $Handle
     }
     $startupDialog = [VRAMWatch.WindowFocus]::GetForegroundWindow()
     if (Test-PubgStartupDialog $startupDialog) {
-        if ($Observe -and -not $state.LaunchDialogHideAttempted -and
-            [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -eq 'UnrealWindow' -and
-            [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $startupDialog -and
-            [VRAMWatch.WindowFocus]::IsWindowVisible($startupDialog)) {
-            $state.LaunchDialogHideAttempted = $true
-            $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($startupDialog, 0) # SW_HIDE
-            Write-PubgLaunchTrace "送出 BattlEye 小框隱藏請求，HWND=$startupDialog，請求回傳=$sent"
-            if (-not $sent) {
-                Write-PubgLaunchTrace "BattlEye 小框隱藏請求未送出，HWND=$startupDialog" -Level warn
-            }
-        } else {
-            Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待退場或確認已不可見。"
-        }
-    } elseif ($pictureSplash -ne [IntPtr]::Zero) {
-        $startupDialog = $pictureSplash
+        Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待退場或確認已不可見。"
     } else {
         $startupDialog = [IntPtr]::Zero
         Request-PubgForeground $Handle
@@ -1043,10 +1011,6 @@ function Confirm-PubgLaunchWindow {
     $windowInfo = if ($focus -eq '已在前景') { '' } else { "，HWND=$Handle" }
     Write-PubgLaunchTrace "偵測到 PUBG 視窗，$($size[0])×$($size[1])，$focus$windowInfo"
     if ($focus -eq '已在前景') {
-        if ($startupDialog -ne [IntPtr]::Zero) {
-            $visible = [VRAMWatch.WindowFocus]::IsWindowVisible($startupDialog)
-            Write-PubgLaunchTrace "PUBG 已在前景，小框可見=$visible"
-        }
         Stop-PubgLaunchWindowWatch
         if ($Observe) { Start-PubgFocusDebug $Game $Handle }
     } else {
@@ -1068,7 +1032,7 @@ function Stop-PubgLaunchWindowWatch {
 }
 
 function Write-PubgStartupWindowSnapshot {
-    param([switch]$Refresh, [switch]$Show, [switch]$Enforce, [IntPtr]$MainHandle = [IntPtr]::Zero)
+    param([switch]$Refresh, [switch]$Show, [switch]$Enforce)
     $processes = @{}
     foreach ($process in (Get-Process -Name 'TslGame*', 'PUBG*', 'BEService*', 'steam', 'steamwebhelper' -ErrorAction SilentlyContinue)) {
         if ($process.SessionId -eq $sessionId) { $processes[[uint32]$process.Id] = $process.ProcessName }
@@ -1104,20 +1068,11 @@ function Write-PubgStartupWindowSnapshot {
         $startupWindow = ($processName -eq 'TslGame_BE' -and $class -eq '#32770') -or
             ($processName -eq 'TslGame' -and $class -eq 'SplashScreenClass')
         if ($Observe -and $Enforce -and -not $state.InspectAllWindows -and $startupWindow -and
-            $handle -ne $MainHandle -and
             [VRAMWatch.WindowFocus]::GetWindowProcessId($handle) -eq $ownerId) {
-            if ($changed -and ($visible -or $minimized)) {
+            if ($changed -and ($visible -or $minimized -or $isForeground)) {
                 $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($handle, 0) # SW_HIDE
                 $level = if ($sent) { 'info' } else { 'warn' }
                 Write-PubgLaunchTrace "啟動小窗隱藏調整，程序=$processName，HWND=$handle，請求回傳=$sent" -Level $level
-            }
-            if ($MainHandle -ne [IntPtr]::Zero -and $isForeground -and
-                [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $handle -and
-                -not $state.LaunchForegroundAdjustments.Contains($identity) -and
-                [VRAMWatch.WindowFocus]::ReadWindowClass($MainHandle) -eq 'UnrealWindow') {
-                [void]$state.LaunchForegroundAdjustments.Add($identity)
-                Request-PubgForeground $MainHandle
-                Write-PubgLaunchTrace "小窗仍佔前景，要求切至 PUBG，HWND=$MainHandle，請求回傳=$($state.LaunchFocusRequested)"
             }
         }
 
@@ -1184,15 +1139,12 @@ function Watch-PubgLaunchWindow {
     Stop-PubgLaunchFocusTimer
     Stop-PubgLaunchWindowWatch
     $state.LaunchWindowGame = $null
-    $state.LaunchDialogHideAttempted = $false
     $state.LaunchWindowHookActive = $false
     $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
     $state.LaunchStartupDialogs = [Collections.Generic.HashSet[IntPtr]]::new()
-    $state.LaunchSplashHidden = [Collections.Generic.HashSet[IntPtr]]::new()
     $state.LaunchSnapshotWindows = @{}
-    $state.LaunchForegroundAdjustments = [Collections.Generic.HashSet[string]]::new()
     Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
         Initialize-PubgWindowEvents
@@ -1957,7 +1909,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSplashHidden = $null; LaunchSnapshotWindows = @{}; LaunchForegroundAdjustments = [Collections.Generic.HashSet[string]]::new(); InspectAllWindows = $false; LaunchDialogHideAttempted = $false
+    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSnapshotWindows = @{}; InspectAllWindows = $false
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null; LaunchCloseTest = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
