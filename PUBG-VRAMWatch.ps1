@@ -320,27 +320,6 @@ function Open-DiagnosticLog {
     $state.ObservationLimitReached = $false
 }
 
-function Enable-DiagnosticLog {
-    Open-DiagnosticLog
-    $state.FullDiagnostics = $null -ne $state.ObservationWriter
-    $gpuStatus = if ($state.DetectedAdapter) { '已確認顯卡' }
-    elseif ($AdapterInstance -or $AdapterName) { '手動指定顯卡，等待確認' }
-    else { '自動辨識顯卡，等待首次採樣' }
-    Write-Diagnostic 'assistant' 'start' @{
-        message = "開始記錄。$gpuStatus"
-        observe = [bool]$Observe; threshold_gib = $state.RestartGiB
-        requested_gpu_name = $AdapterName
-        gpu_model = $state.DetectedAdapter.Model
-        dedicated_capacity_bytes = $state.DetectedAdapter.Capacity
-    }
-}
-
-function Disable-DiagnosticLog {
-    if (-not $state.FullDiagnostics) { return }
-    Write-Diagnostic 'assistant' 'end' @{}
-    $state.FullDiagnostics = $false
-}
-
 $diagnosticLabels = @{
     assistant_started = '助手啟動'; start = '開始記錄'; end = '停止記錄'
     session_start = '偵測到 PUBG 開啟'; game_window_gone = 'PUBG 視窗已關閉'
@@ -369,10 +348,9 @@ function Write-Diagnostic {
         [string]$Block,
         [string]$Kind,
         [System.Collections.IDictionary]$Data,
-        [ValidateSet('info', 'warn', 'error')][string]$Level = 'info',
-        [switch]$Startup
+        [ValidateSet('info', 'warn', 'error')][string]$Level = 'info'
     )
-    if (-not $Observe -and -not $state.FullDiagnostics -and -not $Startup) { return }
+    if (-not $Observe) { return }
     $message = if ($Data.message) { ([string]$Data.message -replace '[\r\n]+',' ').Trim() }
     elseif ($diagnosticLabels.ContainsKey($Kind)) { $diagnosticLabels[$Kind] }
     else { $Kind.Replace('_',' ') }
@@ -401,10 +379,10 @@ function Write-Diagnostic {
     $line = '[{0:yyyy-MM-dd HH:mm:ss.fff zzz}] [{1}] [{2}] {3}' -f
         (Get-Date), $Level.ToUpperInvariant(), $category, $message
     if ($details) { $line += ' | ' + ($details -join '  ') }
-    if ($Observe) { try { [Console]::WriteLine($line) } catch {} }
-    if (-not $Startup -and -not $state.FullDiagnostics) { return }
+    try { [Console]::WriteLine($line) } catch {}
+    if ($Level -eq 'info') { return }
     try {
-        if ($Startup) { Open-DiagnosticLog }
+        Open-DiagnosticLog
         if (-not $state.ObservationWriter) { return }
         $length = $state.ObservationWriter.Encoding.GetByteCount($line + $state.ObservationWriter.NewLine)
         if (($state.ObservationBytes + $length) -gt 5MB) {
@@ -429,7 +407,10 @@ function Set-Status {
     $tooltip = "VRAMWatch｜$modeLabel`n$Message"
     $tooltip = $tooltip.Substring(0, [Math]::Min(63, $tooltip.Length))
     if ($tray.Text -ne $tooltip) { $tray.Text = $tooltip }
-    if ($statusItem.Text -ne $Message) { $statusItem.Text = $Message }
+    if ($statusItem.Text -ne $Message) {
+        $statusItem.Text = $Message
+        if ($Observe) { Write-Diagnostic 'assistant' 'status_changed' @{ message = $Message } }
+    }
 }
 
 function Write-MenuError {
@@ -601,8 +582,8 @@ public static void StopWatching() {
 }
 
 function Write-PubgLaunchTrace {
-    param([string]$Message)
-    Write-Diagnostic 'steam_restart' 'startup_window' @{ message = $Message } -Startup
+    param([string]$Message, [string]$Level = 'info')
+    Write-Diagnostic 'steam_restart' 'startup_window' @{ message = $Message } -Level $Level
 }
 
 function Request-PubgForeground {
@@ -616,7 +597,7 @@ function Request-PubgForeground {
         }
         $state.LaunchFocusRequested = [VRAMWatch.WindowFocus]::SetForegroundWindow($Handle)
     } catch {
-        Write-PubgLaunchTrace ('前景切換失敗。' + $_.Exception.Message)
+        Write-PubgLaunchTrace ('前景切換失敗。' + $_.Exception.Message) -Level error
     }
 }
 
@@ -681,12 +662,12 @@ function Start-PubgFocusDebug {
                 Stop-PubgLaunchWindowWatch
                 Stop-PubgLaunchFocusTimer
             } elseif ($elapsed -ge 30) {
-                Write-PubgLaunchTrace '前景診斷結束：PUBG 主視窗仍未取得焦點。'
+                Write-PubgLaunchTrace "前景診斷結束：PUBG 未取得焦點 | $($snapshot.Text)" -Level warn
                 Stop-PubgLaunchFocusTimer
             }
         } catch {
             Stop-PubgLaunchFocusTimer
-            Write-PubgLaunchTrace ('前景診斷失敗。' + $_.Exception.Message)
+            Write-PubgLaunchTrace ('前景診斷失敗。' + $_.Exception.Message) -Level error
         }
     })
     $state.LaunchFocusTimer.Start()
@@ -736,7 +717,7 @@ function Start-PubgLaunchFocusRetry {
                 }
                 if ($front -eq $retry.StartupDialog -and [VRAMWatch.WindowFocus]::IsWindowVisible($front)) {
                     if ($clock.ElapsedMilliseconds -ge $retry.DialogDeadline) {
-                        Write-PubgLaunchTrace '啟動小框仍在前景，等待期結束。'
+                        Write-PubgLaunchTrace "啟動小框仍在前景，等待期結束 | $((Get-PubgFocusDebugState $retry).Text)" -Level warn
                         Stop-PubgLaunchFocusTimer
                     }
                     return
@@ -775,10 +756,10 @@ function Start-PubgLaunchFocusRetry {
                 return
             }
             Stop-PubgLaunchFocusTimer
-            if ($Observe -or $state.FullDiagnostics) { Start-PubgFocusDebug $retry.Game $retry.Handle }
+            if ($Observe) { Start-PubgFocusDebug $retry.Game $retry.Handle }
         } catch {
             Stop-PubgLaunchFocusTimer
-            Write-PubgLaunchTrace ('前景測試未完成。' + $_.Exception.Message)
+            Write-PubgLaunchTrace ('前景測試未完成。' + $_.Exception.Message) -Level error
         }
     })
     $state.LaunchFocusTimer.Start()
@@ -821,7 +802,7 @@ function Confirm-PubgLaunchWindow {
         try { Start-PubgLaunchFocusRetry $Game $Handle -StartupDialog $startupDialog }
         catch {
             Stop-PubgLaunchFocusTimer
-            Write-PubgLaunchTrace ('無法安排前景補試。' + $_.Exception.Message)
+            Write-PubgLaunchTrace ('無法安排前景補試。' + $_.Exception.Message) -Level error
         }
     }
 }
@@ -862,13 +843,13 @@ function Watch-PubgLaunchWindow {
                 }
             } catch {
                 Stop-PubgLaunchWindowWatch
-                Write-PubgLaunchTrace ('視窗事件處理失敗。' + $_.Exception.Message)
+                Write-PubgLaunchTrace ('視窗事件處理失敗。' + $_.Exception.Message) -Level error
             }
         })
         $state.LaunchWindowHookActive = $true
     } catch {
         Stop-PubgLaunchWindowWatch
-        Write-PubgLaunchTrace ('無法註冊視窗顯示通知。' + $_.Exception.Message)
+        Write-PubgLaunchTrace ('無法註冊視窗顯示通知。' + $_.Exception.Message) -Level error
     }
 }
 
@@ -1360,7 +1341,7 @@ function Invoke-Monitor {
     }
     if ($newGame) {
         $state.Round = $null
-        Update-VramTrend
+        if (-not $Observe) { Update-VramTrend }
         $state.LastMemorySample = $null
         $state.ArmedAt = $null
         $state.LogTail.Clear()
@@ -1391,7 +1372,7 @@ function Invoke-Monitor {
     if ($state.MatchPhaseKey -ne $key) {
         $state.MatchPhaseKey = $key
         $phaseMessage = switch ($phase) {
-            'In game' { '偵測到進場事件，開始記錄顯存' }
+            'In game' { if ($Observe) { '偵測到進場事件' } else { '偵測到進場事件，開始記錄顯存' } }
             'Exit logged' { '偵測到離場訊號' }
             default { '等待可辨識的進場訊號' }
         }
@@ -1399,6 +1380,7 @@ function Invoke-Monitor {
         Set-Status "PUBG | $phase"
     }
 
+    if ($Observe) { return }
     if ($phase -eq 'In game' -and $null -ne $match) {
         Invoke-InGame -Game $game -Match $match -NowMs $nowMs
     } else {
@@ -1600,7 +1582,7 @@ $state = @{
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
     LaunchVisibleWindows = $null
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
-    FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
+    ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null
     LiveSamples = [Collections.Generic.List[object]]::new(); TrendDedicatedCapacity = 0L; TrendSharedCapacity = 0L
@@ -1655,13 +1637,6 @@ try {
     if (-not $ownsMutex) {
         Write-Diagnostic 'assistant' 'already_running' @{ message = '已有另一個助手實例在執行。' } -Level warn
         return
-    }
-    if ($Observe) {
-        try { Enable-DiagnosticLog }
-        catch {
-            $state.ObservationError = $_.Exception.Message
-            Write-Diagnostic 'assistant' 'diagnostic_start_failed' @{ message = $_.Exception.Message } -Level error
-        }
     }
     Write-Diagnostic 'assistant' 'assistant_started' @{ observe = [bool]$Observe; pid = $PID }
 
@@ -1913,25 +1888,9 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             Write-MenuError $_
         }
     })
-    $loggingItem = $menu.Items.Add('記錄診斷日誌')
-    $loggingItem.add_Click({
-        try {
-            if ($state.FullDiagnostics -and $state.ObservationWriter) {
-                Disable-DiagnosticLog
-                Set-Status 'PUBG | Diagnostic logging stopped'
-            } else {
-                Enable-DiagnosticLog
-                if ($state.ObservationWriter) { Set-Status 'PUBG | Diagnostic logging started' }
-            }
-        } catch {
-            $state.ObservationError = $_.Exception.Message
-            Set-Status 'PUBG | Diagnostic log error'
-        } finally {
-            $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
-        }
-    })
+    $thresholdItem.Visible = -not $Observe
+    $trendItem.Visible = -not $Observe
     $menu.add_Opening({
-        $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
         $reference = $state.RestartReferenceGiB
         $stableOption.Enabled = $state.RestartReferenceReady -and $null -ne $reference
         $stableOption.Text = if ($stableOption.Enabled) { '套用參考值 {0:0.##} GB（80% 且趨穩）' -f $reference }
@@ -1948,6 +1907,12 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $diagMenu = $menu.Items.Add('診斷工具')
     $markItem = $diagMenu.DropDownItems.Add('標記卡頓')
     $markItem.add_Click({
+        if ($Observe) {
+            Write-Diagnostic 'play_state' 'stutter_marked' @{
+                message = '手動標記卡頓'; game_pid = $state.GameId; phase = $state.LogTail.Phase
+            } -Level warn
+            return
+        }
         $round = $state.Round
         if ($state.LogTail.Phase -eq 'In game' -and $round -and -not $round.SummarySaved) {
             $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($clock.ElapsedMilliseconds + 45000))
@@ -1955,21 +1920,10 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
                 message = '已標記卡頓，下一筆採樣至少暫緩至標記後 45 秒'; round = $round.Number
             }
         }
-        $sample = $state.LastMemorySample
-        if (-not $sample -or (-not $Observe -and (-not $state.FullDiagnostics -or -not $state.ObservationWriter))) {
-            Set-Status 'PUBG | 請先開啟診斷日誌並取得顯存樣本'
-            return
-        }
-        $ageSeconds = ($clock.ElapsedMilliseconds - $sample.sample_ms) / 1000
-        Write-Diagnostic 'vram' 'stutter_marked' @{
-            message = '手動標記卡頓。最近一筆採樣距今 {0:F0} 秒' -f $ageSeconds
-            round = $sample.round
-            dedicated_bytes = $sample.dedicated_bytes
-            shared_bytes = $sample.shared_bytes
-        }
         Set-Status 'PUBG | 已標記卡頓'
     })
     $logsItem = $diagMenu.DropDownItems.Add('開啟日誌資料夾')
+    $logsItem.Visible = [bool]$Observe
     $logsItem.add_Click({
         try {
             if (Test-Path -LiteralPath $observationRoot -PathType Container) { Invoke-Item -LiteralPath $observationRoot }
@@ -1980,6 +1934,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     })
     $restartResultItem = $diagMenu.DropDownItems.Add('尚無重啟結果')
     $restartResultItem.Enabled = $false
+    $restartResultItem.Visible = -not $Observe
     $diagMenu.add_DropDownOpening({
         $restartResultItem.Text = if ($state.LastRestartResult) { $state.LastRestartResult }
         else { '尚無重啟結果' }
@@ -2025,10 +1980,6 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
             $timer.Start()
         }
     })
-    if ($Observe) {
-        try { Show-VramTrend }
-        catch { Write-Diagnostic 'vram' 'trend_start_failed' @{ message = $_.Exception.Message } -Level error }
-    }
     if ($LaunchWithSteam -and -not (Get-Game)) {
         $steam = Get-SteamPubgState
         if (-not (Test-SteamClientRunning)) {
@@ -2052,6 +2003,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
                 if ($existingWindow) { Confirm-PubgLaunchWindow $existingWindow $existingWindow.MainWindowHandle }
             }
         } else {
+            Write-Diagnostic 'steam_restart' 'steam_state_unknown' @{ message = 'Steam 狀態無法確認'; running = $steam.Running; updating = $steam.Updating } -Level warn
             Set-Status 'PUBG | Steam 狀態無法確認，請從 Steam 啟動遊戲'
         }
     }
@@ -2063,7 +2015,6 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     Stop-PubgLaunchFocusTimer
     Stop-PubgLaunchWindowWatch
     Close-GpuWorker
-    if ($Observe -and $state.LiveSamples.Count) { Save-VramTrendImage }
     if ($state.TrendWindow -and -not $state.TrendWindow.IsDisposed) { $state.TrendWindow.Dispose() }
     if ($tray) { $tray.Visible = $false; $tray.Dispose() }
     if ($customTrayIcon) { $customTrayIcon.Dispose() }
@@ -2072,7 +2023,6 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     if ($context) { $context.Dispose() }
     if ($state.Round -and -not $state.Round.SummarySaved) { Save-RoundSummary $state.Round }
     Complete-GameDiagnostic 'guardian_exited'
-    Disable-DiagnosticLog
     if ($state.ObservationWriter) { $state.ObservationWriter.Dispose() }
     if ($ownsMutex) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
