@@ -23,6 +23,6 @@
 
 日常修改集中到 `main`。累積到可發行的改動，再從固定提交建置並上傳新版本。更新時先從系統匣退出助手，再替換 EXE 或重跑新版的 `Install.cmd`。
 
-要修改或建置，請用 **Code → Download ZIP** 取得原始碼，在 Windows PowerShell 5.1 執行 `.\Build-Exe.ps1`。`PUBG-VRAMWatch.ps1` 是日常版與觀察版共用的來源。
+要修改或建置，請用 **Code → Download ZIP** 取得原始碼，在 Windows PowerShell 5.1 執行 `.\Build-Exe.ps1`。建好後如需放到桌面，再執行 `Install.cmd`。`PUBG-VRAMWatch.ps1` 是日常版與觀察版共用的來源。
 
 VRAMWatch 是獨立開發的非官方工具，與 KRAFTON 無隸屬或合作關係。
