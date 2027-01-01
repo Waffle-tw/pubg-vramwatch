@@ -548,6 +548,29 @@ public static int RaiseWithoutActivation(System.IntPtr hwnd) {
         ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
 }
 
+private delegate bool WindowEnumerator(System.IntPtr hwnd, System.IntPtr parameter);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+private static extern bool EnumWindows(WindowEnumerator callback, System.IntPtr parameter);
+
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+private static extern int GetWindowText(System.IntPtr hwnd, System.Text.StringBuilder text, int capacity);
+
+public static System.IntPtr[] ReadVisibleWindows() {
+    var windows = new System.Collections.Generic.List<System.IntPtr>();
+    WindowEnumerator collect = (hwnd, parameter) => {
+        if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) windows.Add(hwnd);
+        return true;
+    };
+    EnumWindows(collect, System.IntPtr.Zero);
+    return windows.ToArray();
+}
+
+public static bool HasPubgWindowTitle(System.IntPtr hwnd) {
+    var title = new System.Text.StringBuilder(256);
+    GetWindowText(hwnd, title, title.Capacity);
+    return title.ToString().IndexOf("PUBG", System.StringComparison.OrdinalIgnoreCase) >= 0;
+}
+
 public static void Watch(System.Action<System.IntPtr> onVisibleWindow) {
     if (showHook != System.IntPtr.Zero) return;
     const uint EVENT_OBJECT_SHOW = 0x8002;
@@ -856,6 +879,26 @@ function Stop-PubgLaunchWindowWatch {
     if ('VRAMWatch.WindowFocus' -as [type]) { [VRAMWatch.WindowFocus]::StopWatching() }
 }
 
+function Write-PubgStartupWindowSnapshot {
+    foreach ($handle in [VRAMWatch.WindowFocus]::ReadVisibleWindows()) {
+        if ($state.LaunchSnapshotWindows.Contains($handle)) { continue }
+        $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($handle)
+        if (-not $ownerId) { continue }
+        $owner = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+        if (-not $owner -or $owner.SessionId -ne $sessionId) { continue }
+        if ($owner.ProcessName -notmatch '^(TslGame|PUBG|BEService)' -and
+            ($owner.ProcessName -notin @('steam', 'steamwebhelper') -or
+             -not [VRAMWatch.WindowFocus]::HasPubgWindowTitle($handle))) { continue }
+        $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($handle)
+        if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { continue }
+
+        [void]$state.LaunchSnapshotWindows.Add($handle)
+        $class = [VRAMWatch.WindowFocus]::ReadWindowClass($handle)
+        $front = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $handle
+        Write-PubgLaunchTrace "啟動視窗快照，程序=$($owner.ProcessName)，PID=$ownerId，HWND=$handle，類別=$class，尺寸=$($size[0])×$($size[1])，在前景=$front"
+    }
+}
+
 function Watch-PubgLaunchWindow {
     param([int]$TimeoutSeconds = 180)
     Stop-PubgLaunchFocusTimer
@@ -867,6 +910,7 @@ function Watch-PubgLaunchWindow {
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
     $state.LaunchStartupDialogs = [Collections.Generic.HashSet[IntPtr]]::new()
+    $state.LaunchSnapshotWindows = [Collections.Generic.HashSet[IntPtr]]::new()
     Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
         Initialize-PubgWindowEvents
@@ -1317,6 +1361,9 @@ function Invoke-SteamLifecycle {
     if ($null -ne $state.LaunchUntil) {
         $launchSteam = Get-SteamPubgState
         $launchGame = $state.LaunchWindowGame
+        if ($Observe -and -not $launchGame -and $state.LaunchWindowHookActive) {
+            Write-PubgStartupWindowSnapshot
+        }
         if ($launchGame -and $launchGame.HasExited) { $launchGame = $null }
         if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
@@ -1628,7 +1675,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchDialogMinimized = $false
+    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSnapshotWindows = $null; LaunchDialogMinimized = $false
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
