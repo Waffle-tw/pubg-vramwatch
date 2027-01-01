@@ -894,7 +894,9 @@ function Confirm-PubgLaunchWindow {
     if (Test-PubgStartupDialog $startupDialog) {
         if ($Observe -and -not $state.LaunchDialogMinimized -and
             [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -eq 'UnrealWindow' -and
-            [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $startupDialog) {
+            [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $startupDialog -and
+            [VRAMWatch.WindowFocus]::IsWindowVisible($startupDialog) -and
+            -not [VRAMWatch.WindowFocus]::IsIconic($startupDialog)) {
             $state.LaunchDialogMinimized = $true
             $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($startupDialog, 6) # SW_MINIMIZE
             Write-PubgLaunchTrace "送出小框最小化測試，HWND=$startupDialog，請求回傳=$sent"
@@ -902,7 +904,7 @@ function Confirm-PubgLaunchWindow {
                 Write-PubgLaunchTrace "小框最小化請求未送出，HWND=$startupDialog" -Level warn
             }
         } else {
-            Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待自然退場。"
+            Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待退場或確認已不可見。"
         }
     } elseif ($pictureSplash -ne [IntPtr]::Zero) {
         $startupDialog = $pictureSplash
@@ -970,7 +972,7 @@ function Write-PubgStartupWindowSnapshot {
             Write-PubgLaunchTrace "啟動視窗快照，$details"
         }
 
-        if ($Show -and $processName -in @('TslGame', 'TslGame_BE') -and
+        if ($Show -and $processName -eq 'TslGame' -and
             (-not $visible -or $minimized) -and $size -and $size[0] -gt 0 -and $size[1] -gt 0 -and
             [VRAMWatch.WindowFocus]::GetWindowProcessId($handle) -eq $ownerId) {
             $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($handle, 4) # SW_SHOWNOACTIVATE
