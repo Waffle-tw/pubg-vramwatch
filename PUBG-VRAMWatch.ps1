@@ -714,6 +714,10 @@ function Start-PubgLaunchFocusRetry {
             $snapshot = Get-PubgFocusDebugState $retry
             $focused = $snapshot.Foreground -eq $retry.Handle
             Write-PubgLaunchTrace "$($retry.Method) 後 已在前景=$focused | $($snapshot.Text)"
+            if ($retry.Method -eq 'HideStartupDialog') {
+                $dialogVisible = [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Foreground)
+                Write-PubgLaunchTrace "啟動畫面隱藏檢查，可見=$dialogVisible"
+            }
             if ($focused) {
                 Stop-PubgLaunchFocusTimer
                 Stop-PubgLaunchWindowWatch
@@ -721,8 +725,15 @@ function Start-PubgLaunchFocusRetry {
             }
 
             $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
-            if ($snapshot.Foreground -ne $retry.Foreground -or
-                ($inputTick -ge 0 -and $retry.InputTick -ge 0 -and $inputTick -ne $retry.InputTick)) {
+            $inputChanged = $inputTick -ge 0 -and $retry.InputTick -ge 0 -and $inputTick -ne $retry.InputTick
+            if ($retry.Method -eq 'HideStartupDialog') {
+                if (-not $dialogVisible -and -not $inputChanged) {
+                    Request-PubgForeground $retry.Handle
+                    $retry.Method = 'SetForegroundWindowAfterHide'
+                    return
+                }
+            } elseif ($inputChanged -or
+                ($retry.Method -ne 'SetForegroundWindowAfterHide' -and $snapshot.Foreground -ne $retry.Foreground)) {
                 Write-PubgLaunchTrace '偵測到前景變更或桌面輸入，停止自動切換此視窗。'
             } elseif ($retry.Method -eq 'SetForegroundWindow') {
                 $retry.Method = 'BringWindowToTop'
@@ -734,6 +745,24 @@ function Start-PubgLaunchFocusRetry {
                 $result = [VRAMWatch.WindowFocus]::RaiseWithoutActivation($retry.Handle)
                 Write-PubgLaunchTrace "SetWindowPos 提到上層並保留焦點，請求結果（0=已送出）=$result"
                 return
+            } elseif ($retry.Method -eq 'SetWindowPos' -and -not $state.LaunchDialogHideAttempted -and
+                [VRAMWatch.WindowFocus]::ReadWindowClass($snapshot.Foreground) -eq '#32770' -and
+                [VRAMWatch.WindowFocus]::ReadWindowClass($retry.Handle) -eq 'UnrealWindow') {
+                $dialog = $snapshot.Foreground
+                $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($dialog)
+                $owner = if ($ownerId) { Get-Process -Id $ownerId -ErrorAction SilentlyContinue }
+                $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($dialog)
+                if ($owner -and $owner.ProcessName -eq 'TslGame_BE' -and $owner.SessionId -eq $sessionId -and
+                    $size -and $size[0] -gt 0 -and $size[1] -gt 0 -and
+                    $size[0] * 3 -lt $size[2] -and $size[1] * 3 -lt $size[3] -and
+                    [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $dialog -and
+                    [VRAMWatch.WindowFocus]::GetWindowProcessId($dialog) -eq $ownerId) {
+                    $state.LaunchDialogHideAttempted = $true
+                    $retry.Method = 'HideStartupDialog'
+                    $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($dialog, 0)
+                    Write-PubgLaunchTrace "嘗試隱藏 PUBG 小型啟動畫面，HWND=$dialog，尺寸=$($size[0])×$($size[1])，請求回傳=$sent"
+                    return
+                }
             }
             Stop-PubgLaunchFocusTimer
             if ($Observe -or $state.FullDiagnostics) { Start-PubgFocusDebug $retry.Game $retry.Handle }
@@ -797,6 +826,7 @@ function Watch-PubgLaunchWindow {
     $state.LaunchWindowHookActive = $false
     $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
+    $state.LaunchDialogHideAttempted = $false
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
     Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
@@ -1552,7 +1582,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null
+    LaunchVisibleWindows = $null; LaunchDialogHideAttempted = $false
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
     FullDiagnostics = $false; ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
