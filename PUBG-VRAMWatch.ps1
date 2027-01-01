@@ -438,6 +438,11 @@ function Write-MenuError {
     Set-Status ('PUBG | Error: ' + $ErrorRecord.Exception.Message)
 }
 
+function Test-SteamClientRunning {
+    [bool](Get-Process -Name steam -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $sessionId } | Select-Object -First 1)
+}
+
 function Get-SteamPubgState {
     Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam\Apps\578080' -ErrorAction SilentlyContinue
 }
@@ -785,6 +790,7 @@ function Stop-PubgLaunchWindowWatch {
 }
 
 function Watch-PubgLaunchWindow {
+    param([int]$TimeoutSeconds = 180)
     Stop-PubgLaunchFocusTimer
     Stop-PubgLaunchWindowWatch
     $state.LaunchWindowGame = $null
@@ -792,7 +798,7 @@ function Watch-PubgLaunchWindow {
     $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
-    Write-PubgLaunchTrace '開始等待 PUBG 視窗通知，等候上限 180 秒。'
+    Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
         Initialize-PubgWindowEvents
         $state.LaunchWindowTimer = [Windows.Forms.Timer]::new()
@@ -821,10 +827,13 @@ function Watch-PubgLaunchWindow {
 }
 
 function Start-PubgThroughSteam {
+    param([switch]$StartClient)
+    $timeoutSeconds = if ($StartClient) { 300 } else { 180 }
+    $state.LaunchTimeoutSeconds = $timeoutSeconds
     $state.LaunchError = $true
     $state.ForegroundWindow = $null
-    $state.LaunchUntil = $clock.Elapsed.TotalSeconds + 180
-    Watch-PubgLaunchWindow
+    $state.LaunchUntil = $clock.Elapsed.TotalSeconds + $timeoutSeconds
+    Watch-PubgLaunchWindow -TimeoutSeconds $timeoutSeconds
     try { Start-Process 'steam://rungameid/578080' }
     catch {
         $state.LaunchUntil = $null
@@ -839,7 +848,8 @@ function Start-PubgThroughSteam {
     Complete-GameDiagnostic 'steam_launch_requested'
     $state.GameId = $null
     $state.GameStarted = $null
-    Set-Status 'PUBG | Steam launch requested'
+    if ($StartClient) { Set-Status 'PUBG | 等待 Steam 啟動與遊戲視窗' }
+    else { Set-Status 'PUBG | Steam launch requested' }
 }
 
 # One background runspace owns all GPU queries; the UI only consumes completed samples.
@@ -1231,11 +1241,12 @@ function Invoke-SteamLifecycle {
             Stop-PubgLaunchWindowWatch
             $state.LaunchError = $true
             Write-PubgLaunchTrace "啟動等待逾時，已收到 PUBG 視窗=$([bool]$launchGame)，Steam Running=$($launchSteam.Running)"
-            $message = 'PUBG startup timed out after 180 seconds. Check Steam and retry manually.'
+            $message = "PUBG startup timed out after $($state.LaunchTimeoutSeconds) seconds. Check Steam and retry manually."
             if ($state.RestartAttempt) { Set-RestartStage 'game_window' $message 'failed' }
             else { Write-Diagnostic 'steam_restart' 'launch_timeout' @{ message = $message } -Level error; Set-Status $message }
         } else {
-            if ($launchSteam.Updating -eq 1) { Set-Status 'PUBG | Steam 正在更新遊戲' }
+            if (-not (Test-SteamClientRunning)) { Set-Status 'PUBG | 等待 Steam 啟動' }
+            elseif ($launchSteam.Updating -eq 1) { Set-Status 'PUBG | Steam 正在更新遊戲' }
             else { Set-Status 'PUBG | 等待 Steam 與遊戲視窗' }
             return $true
         }
@@ -1525,7 +1536,7 @@ $state = @{
     ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null; RestartReferenceReady = $false; DetectedAdapter = $null
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
-    LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
+    LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
     LaunchVisibleWindows = $null
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
@@ -1960,7 +1971,11 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     }
     if ($LaunchWithSteam -and -not (Get-Game)) {
         $steam = Get-SteamPubgState
-        if ($steam.Running -eq 0 -and $steam.Updating -eq 0) {
+        if (-not (Test-SteamClientRunning)) {
+            Write-PubgLaunchTrace 'Steam 尚未執行，透過 Steam 捷徑協定啟動 Steam 與 PUBG。'
+            try { Start-PubgThroughSteam -StartClient }
+            catch { Set-Status ('PUBG | 無法啟動 Steam：' + $_.Exception.Message) }
+        } elseif ($steam.Running -eq 0 -and $steam.Updating -eq 0) {
             $state.SteamReadyAt = $clock.Elapsed.TotalSeconds
             $state.SteamWaitUntil = $state.SteamReadyAt + 20
             $timer.Interval = 250
