@@ -7,7 +7,7 @@ VRAMWatch 是獨立開發的非官方工具，與 KRAFTON 無隸屬或合作關�
 ## 開始使用
 
 1. 在 GitHub 專案首頁選 **Code → Download ZIP**，並解壓縮。
-2. **日常遊玩**：雙擊 `Install.cmd`，安裝完成後雙擊桌面的 **`PUBG-VRAMWatch.exe`**，一起啟動遊戲和助手。EXE 可移到其他資料夾使用，內含主腳本和圖示。
+2. **日常遊玩**：雙擊 `Install.cmd`，預建 ZIP 會直接複製內附 EXE，原始碼 ZIP 則會先建置。完成後雙擊桌面的 **`PUBG-VRAMWatch.exe`**，一起啟動遊戲和助手。EXE 可移到其他資料夾使用，內含主腳本和圖示。
 3. **可攜觀察**：雙擊 `Observe.cmd` 會啟動 PUBG 並開啟診斷主控台。也可用 `PUBG-VRAMWatch.exe --observe` 啟動同一個觀察模式。兩個入口共用 Steam 啟動流程，Steam 未執行時會以靜默模式啟動。
 
 如果 Windows 顯示「無法確認發行者」，確認檔案來自本專案後，可在解壓縮前對 ZIP 按右鍵，選「內容 → 解除封鎖 → 套用」。已解壓縮時，可對要執行的 `.cmd` 做同樣處理。
