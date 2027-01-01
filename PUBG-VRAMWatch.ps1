@@ -44,7 +44,10 @@ if ($CreateShortcut) {
 function Get-Game {
     param([switch]$Refresh)
     if (-not $Refresh -and $state.GameProcess) {
-        if (-not $state.GameProcess.HasExited) { return $state.GameProcess }
+        if (-not $state.GameProcess.HasExited) {
+            Initialize-PubgWindowEvents
+            if ([VRAMWatch.WindowFocus]::IsWindow($state.GameProcess.MainWindowHandle)) { return $state.GameProcess }
+        }
     }
     $state.GameProcess = $null
     $games = @(Get-Process -Name TslGame -ErrorAction SilentlyContinue |
@@ -474,6 +477,8 @@ private static extern System.IntPtr SetWinEventHook(uint firstEvent, uint lastEv
 private static extern bool UnhookWinEvent(System.IntPtr hook);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool IsWindowVisible(System.IntPtr hwnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindow(System.IntPtr hwnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 private static extern System.IntPtr GetAncestor(System.IntPtr hwnd, uint flags);
 
@@ -1222,18 +1227,21 @@ function Invoke-Monitor {
         $state.LastMemorySample = $null
         $state.ArmedAt = $null
         $state.LogTail.Clear()
-        $steam = Get-SteamPubgState
-        $steamRunning = $steam.Running
-        if ($state.GameId -and $state.DiagnosticOpen) {
-            Write-Diagnostic 'play_state' 'game_window_gone' @{ game_pid = $state.GameId; running = $steam.Running; updating = $steam.Updating }
-            Complete-GameDiagnostic 'game_ended_without_guardian_close'
-        }
-        if ($steam.Updating -eq 1) {
-            Set-Status 'PUBG | Steam 正在更新遊戲'
+        if ($state.GameId) {
+            $now = $clock.ElapsedMilliseconds
+            if ($null -eq $state.GameWindowMissingSince) {
+                $state.GameWindowMissingSince = $now
+                return
+            }
+            if ($now - $state.GameWindowMissingSince -ge 1000) {
+                Write-Diagnostic 'play_state' 'game_window_gone' @{ game_pid = $state.GameId }
+                Complete-GameDiagnostic 'game_ended_without_guardian_close'
+                $context.ExitThread()
+            }
             return
         }
-        if ($state.GameId -and $steamRunning -eq 0) {
-            $context.ExitThread()
+        if ((Get-SteamPubgState).Updating -eq 1) {
+            Set-Status 'PUBG | Steam 正在更新遊戲'
             return
         }
         if ($state.LaunchError) { Set-Status 'PUBG | Steam launch failed. Open Steam to retry.' }
@@ -1241,6 +1249,7 @@ function Invoke-Monitor {
         return
     }
 
+    $state.GameWindowMissingSince = $null
     $state.LaunchError = $false
     $started = $game.StartTime
     $newGame = $state.GameId -ne $game.Id -or $state.GameStarted -ne $started
@@ -1483,7 +1492,7 @@ $sessionId = (Get-Process -Id $PID).SessionId
 $gameLog = Join-Path $env:LOCALAPPDATA 'TslGame\Saved\Logs\TslGame.log'
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $state = @{
-    GameId = $null; GameStarted = $null; GameProcess = $null
+    GameId = $null; GameStarted = $null; GameWindowMissingSince = $null; GameProcess = $null
     GpuWork = $null; GpuRunspace = $null; GpuPending = $false; SampleEpoch = 0L
     LogTail = @{}
     ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null; RestartReferenceReady = $false; DetectedAdapter = $null
@@ -1914,7 +1923,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         } finally {
             $timer.Interval = 2000
             if (($null -ne $state.SteamWaitUntil -and $null -ne $state.SteamReadyAt) -or $state.ClosingGame) { $timer.Interval = 250 }
-            elseif ($null -ne $state.LaunchUntil -or $null -ne $state.ArmedAt -or $state.GpuPending) { $timer.Interval = 1000 }
+            elseif ($null -ne $state.LaunchUntil -or $null -ne $state.ArmedAt -or $state.GpuPending -or $null -ne $state.GameWindowMissingSince) { $timer.Interval = 1000 }
             $timer.Start()
         }
     })
