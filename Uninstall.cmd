@@ -14,6 +14,14 @@ $folder = Join-Path $env:LOCALAPPDATA 'PUBG-VRAMWatch'
 $installed = Join-Path $folder 'PUBG-VRAMWatch.ps1'
 $desktop = [Environment]::GetFolderPath('DesktopDirectory')
 $desktopLink = if ($desktop) { Join-Path $desktop 'PUBG VRAMWatch.lnk' }
+if ($desktop) {
+    $exe = Join-Path $desktop 'PUBG-VRAMWatch.exe'
+    $item = Get-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        $item.VersionInfo.ProductName -eq 'PUBG VRAMWatch') {
+        Remove-Item -LiteralPath $exe -ErrorAction Stop
+    }
+}
 $pathPattern = '(?i)(?:^|\s)-File\s+' + [regex]::Escape(([string][char]34 + $installed + [char]34)) + '(?:\s|$)'
 $directory = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
 if ($directory -and (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
