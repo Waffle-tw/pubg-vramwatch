@@ -13,16 +13,14 @@
 | 你想做什麼 | 開啟 |
 | --- | --- |
 | 直接開始遊玩 | `PUBG-VRAMWatch.exe` |
-| 把日常版放到桌面 | `Install.cmd` |
 | 查看 Steam 啟動和進出場等診斷資訊 | `Observe.cmd` |
-| 移除桌面安裝版 | `Uninstall.cmd` |
 
-兩種模式都能啟動 PUBG。日常版可在系統匣設定重啟門檻、查看顯存趨勢，也可自行選擇 PNG 的儲存位置。觀察版會即時顯示診斷，警告或錯誤會存到程式旁的 `Log`。EXE 目前未簽章。
+兩種模式都能啟動 PUBG。直接解壓即可使用。想從桌面開啟時，將 EXE 移到桌面即可。要用觀察版時，將 `Observe.cmd` 和 EXE 放在同一個資料夾。日常版可在系統匣設定重啟門檻、查看顯存趨勢，也可自行選擇 PNG 的儲存位置。觀察版會即時顯示診斷，警告或錯誤會存到程式旁的 `Log`。EXE 目前未簽章。
 
 ## 原始碼與更新
 
-日常修改集中到 `main`。累積到可發行的改動，再從固定提交建置並上傳新版本。更新時先從系統匣退出助手，再替換 EXE 或重跑新版的 `Install.cmd`。
+日常修改集中到 `main`。累積到可發行的改動，再從固定提交建置並上傳新版本。更新時先從系統匣退出助手，再替換 EXE。要清掉早期安裝版留在 AppData 的檔案或舊捷徑，可以從原始碼使用 `Uninstall.cmd`。
 
-要修改或建置，請用 **Code → Download ZIP** 取得原始碼，在 Windows PowerShell 5.1 執行 `.\Build-Exe.ps1`。建好後如需放到桌面，再執行 `Install.cmd`。`PUBG-VRAMWatch.ps1` 是日常版與觀察版共用的來源。
+要修改或建置，請用 **Code → Download ZIP** 取得原始碼，在 Windows PowerShell 5.1 執行 `.\Build-Exe.ps1`。`PUBG-VRAMWatch.ps1` 是日常版與觀察版共用的來源。
 
 VRAMWatch 是獨立開發的非官方工具，與 KRAFTON 無隸屬或合作關係。
