@@ -692,10 +692,23 @@ function Start-PubgFocusDebug {
     $state.LaunchFocusTimer.Start()
 }
 
+function Test-PubgStartupDialog {
+    param([IntPtr]$Handle)
+    if ([VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -ne '#32770') { return $false }
+    $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($Handle)
+    if (-not $ownerId) { return $false }
+    $owner = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+    if (-not $owner -or $owner.ProcessName -ne 'TslGame_BE' -or $owner.SessionId -ne $sessionId) { return $false }
+    $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($Handle)
+    return ($size -and $size[0] -gt 0 -and $size[1] -gt 0 -and
+        $size[0] * 3 -lt $size[2] -and $size[1] * 3 -lt $size[3])
+}
+
 function Start-PubgLaunchFocusRetry {
-    param($Game, [IntPtr]$Handle)
+    param($Game, [IntPtr]$Handle, [IntPtr]$StartupDialog = [IntPtr]::Zero)
     $state.LaunchFocusRetry = @{
         Game = $Game; Handle = $Handle; Method = 'SetForegroundWindow'
+        StartupDialog = $StartupDialog; DialogDeadline = $clock.ElapsedMilliseconds + 30000
         Foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
         InputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
     }
@@ -709,6 +722,32 @@ function Start-PubgLaunchFocusRetry {
                 -not [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Handle) -or
                 [VRAMWatch.WindowFocus]::IsIconic($retry.Handle)) {
                 Stop-PubgLaunchFocusTimer
+                return
+            }
+            if ($retry.StartupDialog -ne [IntPtr]::Zero) {
+                $front = [VRAMWatch.WindowFocus]::GetForegroundWindow()
+                $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
+                if ($front -eq $retry.Handle -or
+                    ($retry.InputTick -ge 0 -and $inputTick -ge 0 -and $inputTick -ne $retry.InputTick)) {
+                    Write-PubgLaunchTrace "結束小框等待，PUBG 已在前景=$($front -eq $retry.Handle)"
+                    Stop-PubgLaunchFocusTimer
+                    Stop-PubgLaunchWindowWatch
+                    return
+                }
+                if ($front -eq $retry.StartupDialog -and [VRAMWatch.WindowFocus]::IsWindowVisible($front)) {
+                    if ($clock.ElapsedMilliseconds -ge $retry.DialogDeadline) {
+                        Write-PubgLaunchTrace '啟動小框仍在前景，等待期結束。'
+                        Stop-PubgLaunchFocusTimer
+                    }
+                    return
+                }
+
+                Write-PubgLaunchTrace '啟動小框已離開前景，嘗試切換到 PUBG 主視窗。'
+                $retry.StartupDialog = [IntPtr]::Zero
+                $retry.Foreground = $front
+                $retry.Method = 'SetForegroundWindowAfterDialog'
+                Request-PubgForeground $retry.Handle
+                Write-PubgLaunchTrace "小框退場後切換請求回傳=$($state.LaunchFocusRequested)"
                 return
             }
             $snapshot = Get-PubgFocusDebugState $retry
@@ -763,7 +802,14 @@ function Confirm-PubgLaunchWindow {
     if (-not $state.LaunchWindowGame) { $state.LaunchWindowTimer.Start() }
     $state.LaunchWindowGame = $Game
     Stop-PubgLaunchFocusTimer
-    Request-PubgForeground $Handle
+    $state.LaunchFocusRequested = $null
+    $startupDialog = [VRAMWatch.WindowFocus]::GetForegroundWindow()
+    if (Test-PubgStartupDialog $startupDialog) {
+        Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待自然退場。"
+    } else {
+        $startupDialog = [IntPtr]::Zero
+        Request-PubgForeground $Handle
+    }
     $focus = if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) { '已在前景' }
     elseif ($null -ne $state.LaunchFocusRequested) { "尚未確認在前景，切換請求回傳=$($state.LaunchFocusRequested)" }
     else { '尚未確認在前景' }
@@ -772,7 +818,7 @@ function Confirm-PubgLaunchWindow {
     if ($focus -eq '已在前景') {
         Stop-PubgLaunchWindowWatch
     } else {
-        try { Start-PubgLaunchFocusRetry $Game $Handle }
+        try { Start-PubgLaunchFocusRetry $Game $Handle -StartupDialog $startupDialog }
         catch {
             Stop-PubgLaunchFocusTimer
             Write-PubgLaunchTrace ('無法安排前景補試。' + $_.Exception.Message)
