@@ -585,6 +585,104 @@ public static bool HasPubgWindowTitle(System.IntPtr hwnd) {
     return title.ToString().IndexOf("PUBG", System.StringComparison.OrdinalIgnoreCase) >= 0;
 }
 
+private delegate System.IntPtr InputHook(int code, System.IntPtr message, System.IntPtr data);
+private static InputHook keyboardCallback, mouseCallback;
+private static WindowEvent foregroundCallback;
+private static System.IntPtr keyboardHook, mouseHook, foregroundHook;
+private static readonly object traceLock = new object();
+private static readonly System.Collections.Generic.List<string> traceEvents =
+    new System.Collections.Generic.List<string>();
+private static readonly System.Diagnostics.Stopwatch traceClock = new System.Diagnostics.Stopwatch();
+private static readonly long[] lastMouseMove = new long[2];
+private static int droppedTraceEvents;
+
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+private static extern System.IntPtr SetWindowsHookEx(int kind, InputHook callback, System.IntPtr module, uint thread);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+private static extern bool UnhookWindowsHookEx(System.IntPtr hook);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+private static extern System.IntPtr CallNextHookEx(System.IntPtr hook, int code, System.IntPtr message, System.IntPtr data);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+private static extern System.IntPtr GetModuleHandle(string module);
+
+private static void AddTraceEvent(string detail) {
+    lock (traceLock) {
+        if (traceEvents.Count >= 128) { droppedTraceEvents++; return; }
+        traceEvents.Add(System.String.Format(System.Globalization.CultureInfo.InvariantCulture,
+            "+{0:F3}s {1}", traceClock.Elapsed.TotalSeconds, detail));
+    }
+}
+
+public static int StartInputTrace() {
+    StopInputTrace();
+    if (keyboardHook != System.IntPtr.Zero || mouseHook != System.IntPtr.Zero || foregroundHook != System.IntPtr.Zero)
+        throw new System.InvalidOperationException("Unable to detach the previous input diagnostic hooks.");
+    lock (traceLock) {
+        traceEvents.Clear();
+        droppedTraceEvents = 0;
+        lastMouseMove[0] = lastMouseMove[1] = -250;
+        traceClock.Restart();
+    }
+    keyboardCallback = (code, message, data) => {
+        if (code == 0) {
+            int kind = message.ToInt32();
+            int flags = System.Runtime.InteropServices.Marshal.ReadInt32(data, 8);
+            AddTraceEvent("keyboard " + ((kind == 0x100 || kind == 0x104) ? "down" : "up") +
+                " injected=" + ((flags & 0x10) != 0));
+        }
+        return CallNextHookEx(System.IntPtr.Zero, code, message, data);
+    };
+    mouseCallback = (code, message, data) => {
+        if (code == 0) {
+            int kind = message.ToInt32();
+            int flags = System.Runtime.InteropServices.Marshal.ReadInt32(data, 12);
+            bool injected = (flags & 1) != 0;
+            if (kind == 0x200) {
+                int index = injected ? 1 : 0;
+                long now = traceClock.ElapsedMilliseconds;
+                if (now - lastMouseMove[index] >= 250) {
+                    lastMouseMove[index] = now;
+                    AddTraceEvent("mouse move injected=" + injected);
+                }
+            } else {
+                string action = (kind == 0x20A || kind == 0x20E) ? "wheel" : "button";
+                AddTraceEvent("mouse " + action + " injected=" + injected);
+            }
+        }
+        return CallNextHookEx(System.IntPtr.Zero, code, message, data);
+    };
+    foregroundCallback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) =>
+        AddTraceEvent("foreground HWND=" + hwnd + " PID=" + GetWindowProcessId(hwnd));
+    System.IntPtr module = GetModuleHandle(null);
+    keyboardHook = SetWindowsHookEx(13, keyboardCallback, module, 0);
+    mouseHook = SetWindowsHookEx(14, mouseCallback, module, 0);
+    foregroundHook = SetWinEventHook(3, 3, System.IntPtr.Zero, foregroundCallback, 0, 0, 0);
+    return (keyboardHook != System.IntPtr.Zero ? 1 : 0) |
+        (mouseHook != System.IntPtr.Zero ? 2 : 0) | (foregroundHook != System.IntPtr.Zero ? 4 : 0);
+}
+
+public static string[] ReadInputTrace() {
+    lock (traceLock) {
+        if (droppedTraceEvents != 0) traceEvents.Add("dropped events=" + droppedTraceEvents);
+        string[] result = traceEvents.ToArray();
+        traceEvents.Clear();
+        droppedTraceEvents = 0;
+        return result;
+    }
+}
+
+public static void StopInputTrace() {
+    if (keyboardHook != System.IntPtr.Zero && UnhookWindowsHookEx(keyboardHook))
+        keyboardHook = System.IntPtr.Zero;
+    if (mouseHook != System.IntPtr.Zero && UnhookWindowsHookEx(mouseHook))
+        mouseHook = System.IntPtr.Zero;
+    if (foregroundHook != System.IntPtr.Zero && UnhookWinEvent(foregroundHook))
+        foregroundHook = System.IntPtr.Zero;
+    if (keyboardHook == System.IntPtr.Zero) keyboardCallback = null;
+    if (mouseHook == System.IntPtr.Zero) mouseCallback = null;
+    if (foregroundHook == System.IntPtr.Zero) foregroundCallback = null;
+}
+
 public static void Watch(System.Action<System.IntPtr> onVisibleWindow) {
     if (showHook != System.IntPtr.Zero) return;
     const uint EVENT_OBJECT_SHOW = 0x8002;
@@ -639,6 +737,9 @@ function Request-PubgForeground {
 }
 
 function Stop-PubgLaunchFocusTimer {
+    if ($state.LaunchFocusDebug -and ('VRAMWatch.WindowFocus' -as [type])) {
+        [VRAMWatch.WindowFocus]::StopInputTrace()
+    }
     if ($state.LaunchFocusTimer) {
         $state.LaunchFocusTimer.Stop()
         $state.LaunchFocusTimer.Dispose()
@@ -678,6 +779,11 @@ function Start-PubgFocusDebug {
     $watch.FirstForegroundSeconds = if ($initial.Foreground -eq $Handle) { 0.0 } else { $null }
     $state.LaunchFocusDebug = $watch
     Write-PubgLaunchTrace "前景診斷開始（60 秒）：$($watch.Last)"
+    if ($Observe) {
+        $trace = [VRAMWatch.WindowFocus]::StartInputTrace()
+        $level = if ($trace -eq 7) { 'info' } else { 'warn' }
+        Write-PubgLaunchTrace "事件診斷已註冊，鍵盤=$([bool]($trace -band 1))，滑鼠=$([bool]($trace -band 2))，前景=$([bool]($trace -band 4))" -Level $level
+    }
     $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
     $state.LaunchFocusTimer.Interval = 500
     $state.LaunchFocusTimer.add_Tick({
@@ -688,6 +794,9 @@ function Start-PubgFocusDebug {
                 return
             }
             $elapsed = ($clock.ElapsedMilliseconds - $watch.Started) / 1000
+            foreach ($eventLine in [VRAMWatch.WindowFocus]::ReadInputTrace()) {
+                Write-PubgLaunchTrace "事件時間線：$eventLine"
+            }
             $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
             if (-not $watch.InputLogged -and $watch.LastInput -ge 0 -and $inputTick -ge 0 -and $inputTick -ne $watch.LastInput) {
                 $watch.InputLogged = $true
