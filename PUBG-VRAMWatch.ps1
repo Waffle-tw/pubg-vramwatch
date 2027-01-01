@@ -463,6 +463,13 @@ private static extern System.IntPtr SetWinEventHook(uint firstEvent, uint lastEv
 private static extern bool UnhookWinEvent(System.IntPtr hook);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool IsWindowVisible(System.IntPtr hwnd);
+
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+private static extern bool PostMessage(System.IntPtr hwnd, uint message, System.IntPtr wParam, System.IntPtr lParam);
+
+public static bool RequestWindowClose(System.IntPtr hwnd) {
+    return PostMessage(hwnd, 0x0010, System.IntPtr.Zero, System.IntPtr.Zero); // WM_CLOSE
+}
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool IsWindow(System.IntPtr hwnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -639,6 +646,7 @@ function Stop-PubgLaunchFocusTimer {
     }
     $state.LaunchFocusRetry = $null
     $state.LaunchFocusDebug = $null
+    $state.LaunchCloseTest = $null
 }
 
 function Get-PubgFocusDebugState {
@@ -970,6 +978,54 @@ function Write-PubgStartupWindowSnapshot {
         }
     }
     if ($Refresh) { Write-PubgLaunchTrace "視窗盤點完成，共 $count 個頂層視窗。" }
+}
+
+function Test-PubgStartupWindowClose {
+    Initialize-PubgWindowEvents
+    $game = Get-Game -Refresh
+    $main = if ($game) { $game.MainWindowHandle } else { [IntPtr]::Zero }
+    if ($main -eq [IntPtr]::Zero -or
+        [VRAMWatch.WindowFocus]::ReadWindowClass($main) -ne 'UnrealWindow' -or
+        -not [VRAMWatch.WindowFocus]::IsWindowVisible($main)) {
+        Write-PubgLaunchTrace '關閉測試尚未執行：等待 PUBG 主畫面可見。'
+        return
+    }
+
+    Stop-PubgLaunchFocusTimer
+    $state.InspectAllWindows = $true
+    $targets = @{}
+    foreach ($window in [VRAMWatch.WindowFocus]::ReadTopLevelWindows($true)) {
+        if ($window -eq $main -or -not [VRAMWatch.WindowFocus]::IsWindowVisible($window)) { continue }
+        $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($window)
+        $picture = $ownerId -eq $game.Id -and [VRAMWatch.WindowFocus]::ReadWindowClass($window) -eq 'SplashScreenClass'
+        if ($picture -or (Test-PubgStartupDialog $window)) {
+            $sent = [VRAMWatch.WindowFocus]::RequestWindowClose($window)
+            Write-PubgLaunchTrace "啟動小窗關閉測試，HWND=$window，請求回傳=$sent"
+            if ($sent) { $targets[$window] = $ownerId }
+        }
+    }
+    if (-not $targets.Count) {
+        Write-PubgLaunchTrace '目前沒有可見且符合條件的啟動小窗可供關閉測試。'
+        return
+    }
+
+    $state.LaunchCloseTest = @{ Game = $game; Main = $main; Targets = $targets }
+    $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
+    $state.LaunchFocusTimer.Interval = 500
+    $state.LaunchFocusTimer.add_Tick({
+        $test = $state.LaunchCloseTest
+        Stop-PubgLaunchFocusTimer
+        if (-not $test) { return }
+        foreach ($window in $test.Targets.Keys) {
+            $exists = [VRAMWatch.WindowFocus]::GetWindowProcessId($window) -eq $test.Targets[$window]
+            $visible = $exists -and [VRAMWatch.WindowFocus]::IsWindowVisible($window)
+            Write-PubgLaunchTrace "關閉測試結果，HWND=$window，仍存在=$exists，可見=$visible"
+        }
+        $mainExists = [VRAMWatch.WindowFocus]::GetWindowProcessId($test.Main) -eq $test.Game.Id
+        $result = if ($test.Game.HasExited -or -not $mainExists) { 'warn' } else { 'info' }
+        Write-PubgLaunchTrace "關閉測試結果，遊戲已退出=$($test.Game.HasExited)，主畫面仍存在=$mainExists" -Level $result
+    })
+    $state.LaunchFocusTimer.Start()
 }
 
 function Watch-PubgLaunchWindow {
@@ -1750,7 +1806,7 @@ $state = @{
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
     LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSplashHidden = $null; LaunchSnapshotWindows = @{}; InspectAllWindows = $false; LaunchDialogMinimized = $false
-    LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
+    LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null; LaunchCloseTest = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
     MatchCount = 0; Round = $null
@@ -2092,6 +2148,11 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         Set-Status 'PUBG | 已標記卡頓'
     })
     if ($Observe) {
+        $closeTestItem = $diagMenu.DropDownItems.Add('測試關閉可見的 PUBG 啟動小窗')
+        $closeTestItem.add_Click({
+            try { Test-PubgStartupWindowClose }
+            catch { Write-MenuError $_ }
+        })
         $inspectItem = $diagMenu.DropDownItems.Add('盤點並顯示 PUBG 頂層視窗')
         $inspectItem.add_Click({
             try {
