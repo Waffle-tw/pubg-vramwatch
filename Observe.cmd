@@ -1,6 +1,10 @@
 @echo off
 rem Open the portable monitor with console diagnostics.
 setlocal
+if exist "%~dp0PUBG-VRAMWatch.exe" (
+    start "" "%~dp0PUBG-VRAMWatch.exe" --observe
+    exit /b
+)
 set "PUBG_VRAMWATCH_SCRIPT=%~dp0PUBG-VRAMWatch.ps1"
 if not exist "%PUBG_VRAMWATCH_SCRIPT%" (
     echo PUBG-VRAMWatch.ps1 was not found.
