@@ -691,7 +691,7 @@ function Start-PubgFocusDebug {
             $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
             if (-not $watch.InputLogged -and $watch.LastInput -ge 0 -and $inputTick -ge 0 -and $inputTick -ne $watch.LastInput) {
                 $watch.InputLogged = $true
-                Write-PubgLaunchTrace ('前景診斷 +{0:0.0} 秒：偵測到桌面輸入' -f $elapsed)
+                Write-PubgLaunchTrace ('前景診斷 +{0:0.0} 秒：Windows 最近輸入時間戳變動，tick={1} → {2}' -f $elapsed, $watch.LastInput, $inputTick)
             }
             $snapshot = Get-PubgFocusDebugState $watch
             if ($snapshot.Text -ne $watch.Last) {
@@ -771,7 +771,7 @@ function Start-PubgLaunchFocusRetry {
                 if (-not $retry.DialogInputSeen -and $retry.InputTick -ge 0 -and
                     $inputTick -ge 0 -and $inputTick -ne $retry.InputTick) {
                     $retry.DialogInputSeen = $true
-                    Write-PubgLaunchTrace '等待小框期間偵測到桌面輸入，繼續記錄視窗狀態。'
+                    Write-PubgLaunchTrace "等待小框期間 Windows 最近輸入時間戳變動，tick=$($retry.InputTick) → $inputTick；繼續記錄視窗狀態。"
                 }
                 $now = $clock.ElapsedMilliseconds
                 if ($now -ge $retry.DialogDeadline) {
@@ -789,7 +789,7 @@ function Start-PubgLaunchFocusRetry {
                 }
                 if ($now - $retry.DialogGoneAt -lt 400) { return }
                 if ($retry.DialogInputSeen) {
-                    Write-PubgLaunchTrace '確認小框已不可見。桌面已有操作，後續只記錄前景變化。'
+                    Write-PubgLaunchTrace '確認小框已不可見。Windows 最近輸入時間戳已變動，後續只記錄前景變化。'
                     Stop-PubgLaunchFocusTimer
                     if ($Observe) { Start-PubgFocusDebug $retry.Game $retry.Handle }
                     return
@@ -823,7 +823,7 @@ function Start-PubgLaunchFocusRetry {
             $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
             if ($snapshot.Foreground -ne $retry.Foreground -or
                 ($inputTick -ge 0 -and $retry.InputTick -ge 0 -and $inputTick -ne $retry.InputTick)) {
-                Write-PubgLaunchTrace '偵測到前景變更或桌面輸入，停止自動切換此視窗。'
+                Write-PubgLaunchTrace '前景或 Windows 最近輸入時間戳已變動，停止自動切換此視窗。'
             } elseif ($retry.Method -eq 'SetForegroundWindow') {
                 $retry.Method = 'BringWindowToTop'
                 $result = [VRAMWatch.WindowFocus]::ActivateFromTop($retry.Handle)
