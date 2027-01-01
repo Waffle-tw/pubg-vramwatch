@@ -556,9 +556,16 @@ private static extern bool EnumWindows(WindowEnumerator callback, System.IntPtr 
 private static extern int GetWindowText(System.IntPtr hwnd, System.Text.StringBuilder text, int capacity);
 
 public static System.IntPtr[] ReadVisibleWindows() {
+    return ReadTopLevelWindows(false);
+}
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint command);
+
+public static System.IntPtr[] ReadTopLevelWindows(bool includeHidden) {
     var windows = new System.Collections.Generic.List<System.IntPtr>();
     WindowEnumerator collect = (hwnd, parameter) => {
-        if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) windows.Add(hwnd);
+        if (includeHidden || (IsWindowVisible(hwnd) && !IsIconic(hwnd))) windows.Add(hwnd);
         return true;
     };
     EnumWindows(collect, System.IntPtr.Zero);
@@ -866,6 +873,11 @@ function Confirm-PubgLaunchWindow {
     $state.LaunchWindowGame = $Game
     Stop-PubgLaunchFocusTimer
     $state.LaunchFocusRequested = $null
+    if ($Observe -and $state.InspectAllWindows) {
+        Write-PubgLaunchTrace "視窗盤點期間確認 PUBG 主視窗，HWND=$Handle"
+        Write-PubgStartupWindowSnapshot -Refresh
+        return
+    }
     $pictureSplash = [IntPtr]::Zero
     if ($Observe -and [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -eq 'UnrealWindow') {
         $pictureSplash = Hide-PubgPictureSplash $Game $Handle
@@ -920,23 +932,44 @@ function Stop-PubgLaunchWindowWatch {
 }
 
 function Write-PubgStartupWindowSnapshot {
-    foreach ($handle in [VRAMWatch.WindowFocus]::ReadVisibleWindows()) {
-        if ($state.LaunchSnapshotWindows.Contains($handle)) { continue }
-        $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($handle)
-        if (-not $ownerId) { continue }
-        $owner = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
-        if (-not $owner -or $owner.SessionId -ne $sessionId) { continue }
-        if ($owner.ProcessName -notmatch '^(TslGame|PUBG|BEService)' -and
-            ($owner.ProcessName -notin @('steam', 'steamwebhelper') -or
-             -not [VRAMWatch.WindowFocus]::HasPubgWindowTitle($handle))) { continue }
-        $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($handle)
-        if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { continue }
-
-        [void]$state.LaunchSnapshotWindows.Add($handle)
-        $class = [VRAMWatch.WindowFocus]::ReadWindowClass($handle)
-        $front = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $handle
-        Write-PubgLaunchTrace "啟動視窗快照，程序=$($owner.ProcessName)，PID=$ownerId，HWND=$handle，類別=$class，尺寸=$($size[0])×$($size[1])，在前景=$front"
+    param([switch]$Refresh, [switch]$Show)
+    $processes = @{}
+    foreach ($process in (Get-Process -Name 'TslGame*', 'PUBG*', 'BEService*', 'steam', 'steamwebhelper' -ErrorAction SilentlyContinue)) {
+        if ($process.SessionId -eq $sessionId) { $processes[[uint32]$process.Id] = $process.ProcessName }
     }
+
+    $foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
+    $count = 0
+    foreach ($handle in [VRAMWatch.WindowFocus]::ReadTopLevelWindows($true)) {
+        $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($handle)
+        $processName = $processes[$ownerId]
+        if (-not $processName) { continue }
+        $steamWindow = $processName -in @('steam', 'steamwebhelper')
+        if ($steamWindow -and -not [VRAMWatch.WindowFocus]::HasPubgWindowTitle($handle)) { continue }
+
+        $count++
+        $visible = [VRAMWatch.WindowFocus]::IsWindowVisible($handle)
+        $minimized = [VRAMWatch.WindowFocus]::IsIconic($handle)
+        $class = [VRAMWatch.WindowFocus]::ReadWindowClass($handle)
+        $ownerWindow = [VRAMWatch.WindowFocus]::GetWindow($handle, 4) # GW_OWNER
+        $isForeground = $foreground -eq $handle
+        $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($handle)
+        $dimensions = if ($size) { "$($size[0])×$($size[1])" } else { '未知' }
+        $identity = "$ownerId/$handle"
+        $details = "程序=$processName，PID=$ownerId，HWND=$handle，類別=$class，擁有者=$ownerWindow，尺寸=$dimensions，可見=$visible，最小化=$minimized，在前景=$isForeground"
+        if ($Refresh -or $state.LaunchSnapshotWindows[$identity] -ne $details) {
+            $state.LaunchSnapshotWindows[$identity] = $details
+            Write-PubgLaunchTrace "啟動視窗快照，$details"
+        }
+
+        if ($Show -and $processName -in @('TslGame', 'TslGame_BE') -and
+            (-not $visible -or $minimized) -and $size -and $size[0] -gt 0 -and $size[1] -gt 0 -and
+            [VRAMWatch.WindowFocus]::GetWindowProcessId($handle) -eq $ownerId) {
+            $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($handle, 4) # SW_SHOWNOACTIVATE
+            Write-PubgLaunchTrace "送出顯示測試，HWND=$handle，請求回傳=$sent"
+        }
+    }
+    if ($Refresh) { Write-PubgLaunchTrace "視窗盤點完成，共 $count 個頂層視窗。" }
 }
 
 function Watch-PubgLaunchWindow {
@@ -951,7 +984,7 @@ function Watch-PubgLaunchWindow {
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
     $state.LaunchStartupDialogs = [Collections.Generic.HashSet[IntPtr]]::new()
     $state.LaunchSplashHidden = [Collections.Generic.HashSet[IntPtr]]::new()
-    $state.LaunchSnapshotWindows = [Collections.Generic.HashSet[IntPtr]]::new()
+    $state.LaunchSnapshotWindows = @{}
     Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
         Initialize-PubgWindowEvents
@@ -1716,7 +1749,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSplashHidden = $null; LaunchSnapshotWindows = $null; LaunchDialogMinimized = $false
+    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSplashHidden = $null; LaunchSnapshotWindows = @{}; InspectAllWindows = $false; LaunchDialogMinimized = $false
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
@@ -2058,6 +2091,18 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         }
         Set-Status 'PUBG | 已標記卡頓'
     })
+    if ($Observe) {
+        $inspectItem = $diagMenu.DropDownItems.Add('盤點並顯示 PUBG 頂層視窗')
+        $inspectItem.add_Click({
+            try {
+                Initialize-PubgWindowEvents
+                $state.InspectAllWindows = $true
+                Stop-PubgLaunchFocusTimer
+                Write-PubgLaunchTrace '手動顯示測試開始，本次停用自動前景切換。'
+                Write-PubgStartupWindowSnapshot -Refresh -Show
+            } catch { Write-MenuError $_ }
+        })
+    }
     $logsItem = $diagMenu.DropDownItems.Add('開啟日誌資料夾')
     $logsItem.Visible = [bool]$Observe
     $logsItem.add_Click({
