@@ -801,7 +801,6 @@ function Read-RoundMemory {
                 message = ('{0}：{1}' -f $selection, $memory.Model); dedicated_capacity_bytes = $memory.Capacity
             }
         }
-        if ($memory.Capacity -gt 0) { $state.RestartReferenceGiB = $memory.Capacity * 0.8 / 1GB }
         $state.LastMemorySample = [ordered]@{
             dedicated_bytes = $memory.DedicatedUsage; shared_bytes = $memory.SharedUsage
             sample_ms = $clock.ElapsedMilliseconds; round = $Round.Number
@@ -1234,6 +1233,11 @@ function Invoke-InGame {
             DedicatedUsage = $memory.DedicatedUsage; SharedUsage = $memory.SharedUsage; Time = Get-Date
             Capacity = $memory.Capacity; SharedCapacity = $memory.SharedCapacity
         })
+        if ($round.Samples.Count -ge 3) {
+            $recent = @($round.Samples | Select-Object -Last 3)
+            $state.RestartReferenceGiB = ($recent | Measure-Object -Property DedicatedUsage -Average).Average / 1GB
+            $state.RestartReferenceReady = Test-StableVramRestart $round.Samples $null
+        }
     }
     if ($round.Samples.Count -eq 5) {
         Save-RoundSummary $round
@@ -1298,7 +1302,7 @@ function Invoke-RoundExit {
         }
         $round.Completed = $true
         $state.ArmedAt = $null
-        Set-Status ('PUBG | 離場 | 重啟參考值 {0:F2} GiB' -f ($used / 1GB))
+        Set-Status ('PUBG | 離場 | 本場前三筆平均 {0:F2} GB' -f ($used / 1GB))
         return
     }
     if ($null -eq $state.ArmedAt) {
@@ -1382,7 +1386,7 @@ $state = @{
     GameId = $null; GameStarted = $null; GameProcess = $null
     GpuWork = $null; GpuRunspace = $null; GpuPending = $false; SampleEpoch = 0L
     LogTail = @{}
-    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null; DetectedAdapter = $null
+    ArmedAt = $null; RestartGiB = $restartGiB; RestartStable80 = $restartStable80; RestartReferenceGiB = $null; RestartReferenceReady = $false; DetectedAdapter = $null
     RestartSequence = 0; RestartAttempt = $null; LastRestartResult = $null
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; ClosingGame = $null; ForegroundWindow = $null
@@ -1683,7 +1687,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     })
     $stableOption.add_Click({
         try {
-            if ($null -ne $state.RestartReferenceGiB) {
+            if ($state.RestartReferenceReady -and $null -ne $state.RestartReferenceGiB) {
                 Set-RestartLimit $state.RestartReferenceGiB -StableUsage
             }
         }
@@ -1722,9 +1726,10 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     $menu.add_Opening({
         $loggingItem.Checked = $state.FullDiagnostics -and $null -ne $state.ObservationWriter
         $reference = $state.RestartReferenceGiB
-        $stableOption.Enabled = $null -ne $reference
+        $stableOption.Enabled = $state.RestartReferenceReady -and $null -ne $reference
         $stableOption.Text = if ($stableOption.Enabled) { '套用參考值 {0:0.##} GB（80% 且趨穩）' -f $reference }
-        else { '套用參考值（等待顯存讀值）' }
+        elseif ($null -ne $reference) { '參考 {0:0.##} GB（未達 80% 且趨穩條件）' -f $reference }
+        else { '套用參考值（等待三筆有效讀值）' }
         $stableOption.Checked = [bool]$state.RestartStable80
         $thresholdItem.Text = if ($state.RestartStable80 -and $null -ne $state.RestartGiB) {
             '重啟門檻：{0:0.##} GB 且趨穩' -f $state.RestartGiB
