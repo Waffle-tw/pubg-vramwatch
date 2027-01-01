@@ -1,0 +1,68 @@
+name: Publish Windows release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/release-version.txt
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-windows-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and validate the release ZIP
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath '.github/release-version.txt' -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version such as 1.0.0.' }
+
+          & .\Build-Exe.ps1
+          $exe = Get-Item -LiteralPath '.\PUBG-VRAMWatch.exe'
+          if ($exe.VersionInfo.FileVersion -ne "$version.0") {
+              throw "EXE version does not match $version."
+          }
+
+          $files = @('PUBG-VRAMWatch.exe', 'Observe.cmd')
+          $zip = Join-Path $env:RUNNER_TEMP "PUBG-VRAMWatch-$version-windows-x64.zip"
+          Compress-Archive -LiteralPath $files -DestinationPath $zip
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+              if (@(Compare-Object $files @($archive.Entries.Name)).Count) {
+                  throw 'Unexpected files in the release ZIP.'
+              }
+          } finally { $archive.Dispose() }
+          "VRAMWATCH_RELEASE_ZIP=$zip" >> $env:GITHUB_ENV
+          "VRAMWATCH_RELEASE_TAG=v$version" >> $env:GITHUB_ENV
+
+      - name: Publish the GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $notes = Join-Path $env:RUNNER_TEMP 'vramwatch-release-notes.md'
+          @'
+          適用於 64 位元 Windows 的 Steam 版 PUBG。
+
+          下載下方的 Windows x64 ZIP 並解壓縮。
+
+          - 雙擊 `PUBG-VRAMWatch.exe` 進入日常背景模式。
+          - 雙擊 `Observe.cmd` 進入觀察模式。
+          - 免安裝，EXE 目前未簽章。自動重啟預設停用。
+          '@ | Set-Content -LiteralPath $notes -Encoding UTF8
+          gh release create $env:VRAMWATCH_RELEASE_TAG $env:VRAMWATCH_RELEASE_ZIP --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "PUBG VRAMWatch $env:VRAMWATCH_RELEASE_TAG" --notes-file $notes --latest
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release creation failed.' }
