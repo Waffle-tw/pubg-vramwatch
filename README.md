@@ -4,9 +4,7 @@
 
 ## 下載與使用
 
-**[前往 GitHub Releases](https://github.com/Waffle-tw/pubg-vramwatch/releases)**
-
-正式發行版會附帶 `PUBG-VRAMWatch-<版本>-windows-x64.zip`。目前 Releases 上是早期測試版，正式 EXE 發行包尚未上傳。
+**[下載 v1.0.0｜Windows x64 ZIP](https://github.com/Waffle-tw/pubg-vramwatch/releases/download/v1.0.0/PUBG-VRAMWatch-1.0.0-windows-x64.zip)**
 
 解壓發行 ZIP 後：
 
@@ -19,7 +17,7 @@
 
 ## 原始碼與更新
 
-日常修改集中到 `main`。累積到可發行的改動，再從固定提交建置並上傳新版本。更新時先從系統匣退出助手，再替換 EXE。要清掉早期安裝版留在 AppData 的檔案或舊捷徑，可以從原始碼使用 `Uninstall.cmd`。
+日常修改集中到 `main`。發行時，先讓 EXE 版本和 `.github/release-version.txt` 一致，再由 GitHub Actions 建置並發佈固定版本。更新時先從系統匣退出助手，再替換 EXE。要清掉早期安裝版留在 AppData 的檔案或舊捷徑，可以從原始碼使用 `Uninstall.cmd`。
 
 要修改或建置，請用 **Code → Download ZIP** 取得原始碼，在 Windows PowerShell 5.1 執行 `.\Build-Exe.ps1`。`PUBG-VRAMWatch.ps1` 是日常版與觀察版共用的來源。
 
