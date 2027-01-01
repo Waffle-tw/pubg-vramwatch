@@ -1,0 +1,71 @@
+[CmdletBinding()]
+param([switch]$Install)
+
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -ne 'Desktop') {
+    throw 'Run this build with Windows PowerShell 5.1.'
+}
+
+$destination = if ($Install) { [Environment]::GetFolderPath('DesktopDirectory') } else { $PSScriptRoot }
+if (-not $destination -or -not (Test-Path -LiteralPath $destination -PathType Container)) {
+    throw 'The destination folder does not exist.'
+}
+
+$csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+$automation = [System.Management.Automation.PowerShell].Assembly.Location
+$source = Join-Path $PSScriptRoot 'PUBG-VRAMWatch.ps1'
+$hostSource = Join-Path $PSScriptRoot 'VRAMWatchHost.cs'
+$script = [IO.File]::ReadAllText($source)
+$icon = [regex]::Match($script, '(?m)^\s*\$iconData = @\x27\r?\n(?<bytes>[\sA-Za-z0-9+/=]+?)\r?\n\x27@')
+if (-not $icon.Success) { throw 'The embedded tray icon could not be found.' }
+
+$work = Join-Path ([IO.Path]::GetTempPath()) ('VRAMWatchBuild-' + [guid]::NewGuid())
+[void][IO.Directory]::CreateDirectory($work)
+$iconPath = Join-Path $work 'VRAMWatch.ico'
+$built = Join-Path $work 'PUBG-VRAMWatch.exe'
+$target = Join-Path $destination 'PUBG-VRAMWatch.exe'
+$staged = Join-Path $destination ('.VRAMWatch-' + [guid]::NewGuid() + '.exe')
+try {
+    [IO.File]::WriteAllBytes($iconPath, [Convert]::FromBase64String($icon.Groups['bytes'].Value))
+    & $csc /nologo /target:winexe /platform:x64 "/out:$built" "/win32icon:$iconPath" "/resource:$source,PUBG-VRAMWatch.ps1" "/reference:$automation" /reference:System.Windows.Forms.dll $hostSource
+    if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($built)) { throw 'EXE build failed.' }
+
+    $test = Start-Process -FilePath $built -ArgumentList '--self-test' -Wait -PassThru
+    if ($test.ExitCode -ne 0) { throw 'EXE self-test failed.' }
+
+    if (Test-Path -LiteralPath $target) {
+        $existing = Get-Item -LiteralPath $target
+        if ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $existing.VersionInfo.ProductName -ne 'PUBG VRAMWatch') {
+            throw 'A different file already uses the destination name.'
+        }
+    }
+    [IO.File]::Copy($built, $staged, $false)
+    if ([IO.File]::Exists($target)) {
+        $backup = $staged + '.bak'
+        [IO.File]::Replace($staged, $target, $backup)
+        [IO.File]::Delete($backup)
+    } else {
+        [IO.File]::Move($staged, $target)
+    }
+
+    if ($Install) {
+        $legacyLink = Join-Path $destination 'PUBG VRAMWatch.lnk'
+        $legacyScript = Join-Path $env:LOCALAPPDATA 'PUBG-VRAMWatch\PUBG-VRAMWatch.ps1'
+        if (Test-Path -LiteralPath $legacyLink -PathType Leaf) {
+            $linkItem = Get-Item -LiteralPath $legacyLink -Force
+            if (-not ($linkItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $legacy = (New-Object -ComObject WScript.Shell).CreateShortcut($legacyLink)
+                if ($legacy.Arguments.Contains(('"' + $legacyScript + '"'))) {
+                    Remove-Item -LiteralPath $legacyLink -Force
+                }
+            }
+        }
+    }
+    Write-Host $target
+} finally {
+    [IO.File]::Delete($staged)
+    [IO.File]::Delete($built)
+    [IO.File]::Delete($iconPath)
+    [IO.Directory]::Delete($work)
+}
