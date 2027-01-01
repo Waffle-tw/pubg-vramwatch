@@ -509,6 +509,15 @@ public static int[] GetWindowDimensions(System.IntPtr hwnd) {
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern System.IntPtr GetForegroundWindow();
 
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+private static extern int DwmGetWindowAttribute(System.IntPtr hwnd, int attribute, out int value, int size);
+
+public static int ReadCloakFlags(System.IntPtr hwnd) {
+    const int DWMWA_CLOAKED = 14;
+    int flags;
+    return DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out flags, sizeof(int)) == 0 ? flags : -1;
+}
+
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool IsIconic(System.IntPtr hwnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -650,9 +659,12 @@ function Get-PubgFocusDebugState {
     $ownerName = if ($owner) { $owner.ProcessName } else { '-' }
     $foregroundClass = [VRAMWatch.WindowFocus]::ReadWindowClass($foreground)
     $targetClass = [VRAMWatch.WindowFocus]::ReadWindowClass($Watch.Handle)
+    $cloakFlags = [VRAMWatch.WindowFocus]::ReadCloakFlags($Watch.Handle)
+    $cloak = if ($cloakFlags -lt 0) { '未知' } else { "0x{0:X}" -f $cloakFlags }
+    $windowOwner = [VRAMWatch.WindowFocus]::GetWindow($Watch.Handle, 4) # GW_OWNER
     [pscustomobject]@{
         Foreground = $foreground; Main = $main
-        Text = "目標=$($Watch.Handle) [$targetClass]，主視窗=$main，可見=$visible，最小化=$minimized，前景=$foreground [$ownerName PID=$ownerId $foregroundClass]"
+        Text = "目標=$($Watch.Handle) [$targetClass]，主視窗=$main，擁有者=$windowOwner，可見=$visible，最小化=$minimized，DWM cloak=$cloak，前景=$foreground [$ownerName PID=$ownerId $foregroundClass]"
     }
 }
 
