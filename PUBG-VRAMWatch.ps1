@@ -7,6 +7,8 @@ param(
     [switch]$Portable,
     [switch]$CreateShortcut,
     [switch]$LaunchWithSteam,
+    [Parameter(DontShow)]
+    [switch]$SkipAutoUpdate,
     [ValidatePattern('^[a-zA-Z0-9_]+$')]
     [string]$AdapterInstance,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9 ._()-]*$')]
@@ -38,6 +40,68 @@ if ($CreateShortcut) {
     $shortcut.Description = 'PUBG VRAMWatch'
     $shortcut.Save()
     Write-Output $shortcutPath
+    return
+}
+
+function Update-VramWatchScript {
+    param([string]$ScriptPath)
+
+    $temporaryPath = $null
+    $backupPath = $null
+    try {
+        $uri = 'https://api.github.com/repos/Waffle-tw/pubg-vramwatch/contents/PUBG-VRAMWatch.ps1?ref=main'
+        $entry = Invoke-RestMethod -Uri $uri -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'PUBG-VRAMWatch' }
+        if ($entry.type -ne 'file' -or $entry.path -ne 'PUBG-VRAMWatch.ps1' -or
+            $entry.encoding -ne 'base64' -or $entry.sha -notmatch '^[0-9a-f]{40}$' -or
+            $entry.size -lt 1024 -or $entry.size -gt 1MB) {
+            throw 'Unexpected GitHub file response.'
+        }
+
+        $bytes = [Convert]::FromBase64String($entry.content)
+        if ($bytes.Length -ne $entry.size) { throw 'Update length mismatch.' }
+        $header = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)" + [char]0)
+        $blob = [byte[]]($header + $bytes)
+        $sha = [Security.Cryptography.SHA1]::Create()
+        try { $actual = [BitConverter]::ToString($sha.ComputeHash($blob)).Replace('-', '') }
+        finally { $sha.Dispose() }
+        if ($actual -ne $entry.sha) { throw 'Update content does not match the GitHub blob.' }
+
+        $source = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
+        $local = [IO.File]::ReadAllText($ScriptPath)
+        if ($local -ceq $source) { return $false }
+
+        $temporaryPath = Join-Path ([IO.Path]::GetDirectoryName($ScriptPath)) ('.vramwatch-update-' + [guid]::NewGuid() + '.ps1')
+        [IO.File]::WriteAllText($temporaryPath, $source, [Text.UTF8Encoding]::new($true))
+        $tokens = $null
+        $errors = $null
+        $parsed = [Management.Automation.Language.Parser]::ParseFile($temporaryPath, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -or 'LaunchWithSteam' -notin $parsed.ParamBlock.Parameters.Name.VariablePath.UserPath -or
+            'SkipAutoUpdate' -notin $parsed.ParamBlock.Parameters.Name.VariablePath.UserPath) {
+            throw 'The downloaded script failed validation.'
+        }
+
+        $backupPath = $temporaryPath + '.bak'
+        [IO.File]::Replace($temporaryPath, $ScriptPath, $backupPath)
+        if ($Observe) { Write-Host 'VRAMWatch 已更新至 GitHub 最新版。' }
+        return $true
+    } catch {
+        if ($Observe) { Write-Host ('VRAMWatch 更新略過，繼續使用本機版本。' + $_.Exception.Message) }
+        return $false
+    } finally {
+        if ($temporaryPath -and [IO.File]::Exists($temporaryPath)) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($backupPath -and [IO.File]::Exists($backupPath) -and [IO.File]::Exists($ScriptPath)) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($LaunchWithSteam -and -not $SkipAutoUpdate -and (Update-VramWatchScript -ScriptPath $PSCommandPath)) {
+    $nextArguments = @{}
+    foreach ($key in $PSBoundParameters.Keys) { $nextArguments[$key] = $PSBoundParameters[$key] }
+    $nextArguments.SkipAutoUpdate = $true
+    & $PSCommandPath @nextArguments
     return
 }
 
