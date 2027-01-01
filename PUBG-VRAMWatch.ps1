@@ -536,14 +536,10 @@ private static extern bool SetWindowPos(System.IntPtr hwnd, System.IntPtr insert
     int x, int y, int width, int height, uint flags);
 
 public static int RaiseWithoutActivation(System.IntPtr hwnd) {
-    return PlaceAtTop(hwnd, false);
-}
-
-public static int PlaceAtTop(System.IntPtr hwnd, bool activate) {
     const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010;
     const uint SWP_NOOWNERZORDER = 0x0200, SWP_ASYNCWINDOWPOS = 0x4000;
     uint flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-    if (!activate) flags |= SWP_NOACTIVATE;
+    flags |= SWP_NOACTIVATE;
     return SetWindowPos(hwnd, System.IntPtr.Zero, 0, 0, 0, 0, flags)
         ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
 }
@@ -664,14 +660,15 @@ function Start-PubgFocusDebug {
     param($Game, [IntPtr]$Handle)
     $watch = @{
         Game = $Game; Handle = $Handle; Started = $clock.ElapsedMilliseconds
-        NextAttempt = 0L; Attempts = 0; LastMethod = $null; LastAttemptAt = $null
-        Methods = @('SetForegroundWindow', 'BringWindowToTop', 'SetWindowPos+Activate', 'SetWindowPos+NoActivate')
     }
     $initial = Get-PubgFocusDebugState $watch
     $watch.Last = $initial.Text
     $watch.FirstForegroundSeconds = if ($initial.Foreground -eq $Handle) { 0.0 } else { $null }
     $state.LaunchFocusDebug = $watch
     Write-PubgLaunchTrace "前景診斷開始（60 秒）：$($watch.Last)"
+    if ($initial.Foreground -ne $Handle) {
+        Write-PubgLaunchTrace '工作檢視測試：按 Win + Tab，再選 PUBG 縮圖。這段診斷只觀察前景變化。'
+    }
     $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
     $state.LaunchFocusTimer.Interval = 500
     $state.LaunchFocusTimer.add_Tick({
@@ -690,10 +687,7 @@ function Start-PubgFocusDebug {
             $focused = $snapshot.Foreground -eq $watch.Handle
             if ($focused -and $null -eq $watch.FirstForegroundSeconds) {
                 $watch.FirstForegroundSeconds = $elapsed
-                $last = if ($watch.LastMethod) {
-                    '，距離上次請求 {0:0.0} 秒，上次方法={1}' -f ($elapsed - $watch.LastAttemptAt), $watch.LastMethod
-                } else { '' }
-                Write-PubgLaunchTrace ('PUBG 首次取得前景：+{0:0.0} 秒{1}' -f $elapsed, $last)
+                Write-PubgLaunchTrace ('PUBG 首次取得前景：+{0:0.0} 秒' -f $elapsed)
             }
             if ($elapsed -ge 60) {
                 $wasFocused = $null -ne $watch.FirstForegroundSeconds
@@ -702,33 +696,6 @@ function Start-PubgFocusDebug {
                 Write-PubgLaunchTrace "前景診斷結束：PUBG 曾在前景=$wasFocused$first，結束時在前景=$focused | $($snapshot.Text)" -Level $level
                 Stop-PubgLaunchFocusTimer
                 return
-            }
-            $now = $clock.ElapsedMilliseconds
-            if (-not $state.InspectAllWindows -and $null -eq $watch.FirstForegroundSeconds -and
-                $watch.Attempts -lt $watch.Methods.Count -and $now -ge $watch.NextAttempt -and
-                [VRAMWatch.WindowFocus]::GetWindowProcessId($watch.Handle) -eq $watch.Game.Id -and
-                [VRAMWatch.WindowFocus]::IsWindowVisible($watch.Handle) -and
-                -not [VRAMWatch.WindowFocus]::IsIconic($watch.Handle)) {
-                $watch.NextAttempt = $now + 2000
-                $method = $watch.Methods[$watch.Attempts]
-                $watch.Attempts++
-                $watch.LastMethod = $method
-                $watch.LastAttemptAt = ($now - $watch.Started) / 1000
-                $result = switch ($method) {
-                    'SetForegroundWindow' { [VRAMWatch.WindowFocus]::SetForegroundWindow($watch.Handle) }
-                    'BringWindowToTop' { [VRAMWatch.WindowFocus]::ActivateFromTop($watch.Handle) }
-                    'SetWindowPos+Activate' { [VRAMWatch.WindowFocus]::PlaceAtTop($watch.Handle, $true) }
-                    'SetWindowPos+NoActivate' { [VRAMWatch.WindowFocus]::RaiseWithoutActivation($watch.Handle) }
-                }
-                $after = [VRAMWatch.WindowFocus]::GetForegroundWindow()
-                Write-PubgLaunchTrace "前景方式測試 #$($watch.Attempts)，方法=$method，切換前=$($snapshot.Foreground)，請求回傳=$result，切換後=$after"
-                if ($watch.Attempts -eq $watch.Methods.Count -and $after -ne $watch.Handle) {
-                    Write-PubgLaunchTrace '四種方式都已嘗試，剩餘時間只觀察前景變化。'
-                }
-                if ($after -eq $watch.Handle) {
-                    $watch.FirstForegroundSeconds = ($clock.ElapsedMilliseconds - $watch.Started) / 1000
-                    Write-PubgLaunchTrace ('PUBG 首次取得前景：+{0:0.000} 秒' -f $watch.FirstForegroundSeconds)
-                }
             }
         } catch {
             Stop-PubgLaunchFocusTimer
