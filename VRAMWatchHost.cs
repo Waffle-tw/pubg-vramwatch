@@ -51,34 +51,25 @@ internal static class VramWatchHost
                 runspace.ApartmentState = ApartmentState.STA;
                 runspace.ThreadOptions = PSThreadOptions.UseCurrentThread;
                 runspace.Open();
+                if (selfTest)
+                {
+                    Token[] tokens;
+                    ParseError[] errors;
+                    Parser.ParseInput(source, out tokens, out errors);
+                    if (errors.Length != 0)
+                        throw new InvalidOperationException(errors[0].Message);
+                    CheckStartup(runspace, source, false);
+                    CheckStartup(runspace, source, true);
+                    Console.WriteLine("VRAMWatch installed and observation startup checks passed.");
+                    return 0;
+                }
                 using (PowerShell shell = PowerShell.Create())
                 {
                     shell.Runspace = runspace;
-                    if (selfTest)
-                    {
-                        Token[] tokens;
-                        ParseError[] errors;
-                        Parser.ParseInput(source, out tokens, out errors);
-                        if (errors.Length != 0)
-                            throw new InvalidOperationException(errors[0].Message);
-                        shell.AddScript("Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop; " +
-                            "Get-Command Get-CimInstance -ErrorAction Stop | Out-Null");
-                    }
-                    else
-                    {
-                        shell.AddScript(source).AddParameter("LaunchWithSteam");
-                        if (observe)
-                        {
-                            shell.AddParameter("Observe").AddParameter("Portable")
-                                .AddParameter("PackagedRoot", AppDomain.CurrentDomain.BaseDirectory);
-                        }
-                    }
-
+                    ConfigureLaunch(shell, source, observe);
                     shell.Invoke();
                     if (shell.HadErrors)
                         throw new InvalidOperationException(shell.Streams.Error[0].ToString());
-                    if (selfTest)
-                        Console.WriteLine("VRAMWatch embedded PowerShell host passed.");
                 }
             }
             return 0;
@@ -90,6 +81,33 @@ internal static class VramWatchHost
             else
                 MessageBox.Show(error.Message, "PUBG VRAMWatch", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
+        }
+    }
+
+    private static void ConfigureLaunch(PowerShell shell, string source, bool observe)
+    {
+        shell.AddScript(source).AddParameter("LaunchWithSteam");
+        if (observe)
+        {
+            shell.AddParameter("Observe").AddParameter("Portable")
+                .AddParameter("PackagedRoot", AppDomain.CurrentDomain.BaseDirectory);
+        }
+    }
+
+    private static void CheckStartup(Runspace runspace, string source, bool observe)
+    {
+        using (PowerShell shell = PowerShell.Create())
+        {
+            shell.Runspace = runspace;
+            ConfigureLaunch(shell, source, observe);
+            shell.AddParameter("PackagedSelfTest");
+            var results = shell.Invoke();
+            if (shell.HadErrors)
+                throw new InvalidOperationException(shell.Streams.Error[0].ToString());
+            foreach (PSObject item in results)
+                if (item.ToString() == "VRAMWatch startup initialized.")
+                    return;
+            throw new InvalidOperationException("The embedded script did not reach startup.");
         }
     }
 }
