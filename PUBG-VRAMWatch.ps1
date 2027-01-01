@@ -523,6 +523,18 @@ public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetForegroundWindow(System.IntPtr hwnd);
 
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+private static extern bool SetWindowPos(System.IntPtr hwnd, System.IntPtr insertAfter,
+    int x, int y, int width, int height, uint flags);
+
+public static int RaiseWithoutActivation(System.IntPtr hwnd) {
+    const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010;
+    const uint SWP_NOOWNERZORDER = 0x0200, SWP_ASYNCWINDOWPOS = 0x4000;
+    return SetWindowPos(hwnd, System.IntPtr.Zero, 0, 0, 0, 0,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS)
+        ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+}
+
 public static void Watch(System.Action<System.IntPtr> onVisibleWindow) {
     if (showHook != System.IntPtr.Zero) return;
     const uint EVENT_OBJECT_SHOW = 0x8002;
@@ -664,6 +676,13 @@ function Start-PubgLaunchFocusRetry {
                 $focused = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $retry.Handle
                 Write-PubgLaunchTrace "前景切換已補試一次，已在前景=$focused"
                 if ($focused) { return }
+                if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $foreground -and
+                    [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Handle) -and
+                    -not [VRAMWatch.WindowFocus]::IsIconic($retry.Handle)) {
+                    $raiseError = [VRAMWatch.WindowFocus]::RaiseWithoutActivation($retry.Handle)
+                    if ($raiseError -eq 0) { Write-PubgLaunchTrace '已送出視窗提到上層的請求，保留目前焦點。' }
+                    else { Write-PubgLaunchTrace "視窗提到上層失敗，Windows 錯誤碼=$raiseError" }
+                }
             }
             if ($Observe -or $state.FullDiagnostics) { Start-PubgFocusDebug $retry.Game $retry.Handle }
         } catch {
