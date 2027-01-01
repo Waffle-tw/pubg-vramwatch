@@ -709,6 +709,12 @@ function Start-PubgLaunchFocusRetry {
             if ($retry.StartupDialog -ne [IntPtr]::Zero) {
                 $front = [VRAMWatch.WindowFocus]::GetForegroundWindow()
                 $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
+                $dialogVisible = [VRAMWatch.WindowFocus]::IsWindowVisible($retry.StartupDialog)
+                $dialogIconic = $dialogVisible -and [VRAMWatch.WindowFocus]::IsIconic($retry.StartupDialog)
+                if ($state.LaunchDialogMinimized -and $retry.LastDialogIconic -ne $dialogIconic) {
+                    $retry.LastDialogIconic = $dialogIconic
+                    Write-PubgLaunchTrace "小框最小化測試結果，可見=$dialogVisible，最小化=$dialogIconic"
+                }
                 if ($front -eq $retry.Handle) {
                     Write-PubgLaunchTrace 'PUBG 主視窗已在前景，結束小框追蹤。'
                     Stop-PubgLaunchFocusTimer
@@ -726,7 +732,7 @@ function Start-PubgLaunchFocusRetry {
                     Stop-PubgLaunchFocusTimer
                     return
                 }
-                if ([VRAMWatch.WindowFocus]::IsWindowVisible($retry.StartupDialog)) {
+                if ($dialogVisible -and -not $dialogIconic) {
                     $retry.DialogGoneAt = $null
                     return
                 }
@@ -736,13 +742,13 @@ function Start-PubgLaunchFocusRetry {
                 }
                 if ($now - $retry.DialogGoneAt -lt 400) { return }
                 if ($retry.DialogInputSeen) {
-                    Write-PubgLaunchTrace '確認小框已不可見。桌面已有操作，後續只記錄前景變化。'
+                    Write-PubgLaunchTrace '確認小框已退場或最小化。桌面已有操作，後續只記錄前景變化。'
                     Stop-PubgLaunchFocusTimer
                     if ($Observe) { Start-PubgFocusDebug $retry.Game $retry.Handle }
                     return
                 }
 
-                Write-PubgLaunchTrace '確認啟動小框已不可見，嘗試切換到 PUBG 主視窗。'
+                Write-PubgLaunchTrace '確認啟動小框已退場或最小化，嘗試切換到 PUBG 主視窗。'
                 $retry.StartupDialog = [IntPtr]::Zero
                 $retry.Foreground = $front
                 $retry.Method = 'SetForegroundWindowAfterDialog'
@@ -805,7 +811,18 @@ function Confirm-PubgLaunchWindow {
     $state.LaunchFocusRequested = $null
     $startupDialog = [VRAMWatch.WindowFocus]::GetForegroundWindow()
     if (Test-PubgStartupDialog $startupDialog) {
-        Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待自然退場。"
+        if ($Observe -and -not $state.LaunchDialogMinimized -and
+            [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -eq 'UnrealWindow' -and
+            [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $startupDialog) {
+            $state.LaunchDialogMinimized = $true
+            $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($startupDialog, 6) # SW_MINIMIZE
+            Write-PubgLaunchTrace "送出小框最小化測試，HWND=$startupDialog，請求回傳=$sent"
+            if (-not $sent) {
+                Write-PubgLaunchTrace "小框最小化請求未送出，HWND=$startupDialog" -Level warn
+            }
+        } else {
+            Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待自然退場。"
+        }
     } else {
         $startupDialog = [IntPtr]::Zero
         Request-PubgForeground $Handle
@@ -816,6 +833,10 @@ function Confirm-PubgLaunchWindow {
     $windowInfo = if ($focus -eq '已在前景') { '' } else { "，HWND=$Handle" }
     Write-PubgLaunchTrace "偵測到 PUBG 視窗，$($size[0])×$($size[1])，$focus$windowInfo"
     if ($focus -eq '已在前景') {
+        if ($startupDialog -ne [IntPtr]::Zero -and $state.LaunchDialogMinimized) {
+            $iconic = [VRAMWatch.WindowFocus]::IsIconic($startupDialog)
+            Write-PubgLaunchTrace "PUBG 已在前景，小框最小化=$iconic"
+        }
         Stop-PubgLaunchWindowWatch
     } else {
         try { Start-PubgLaunchFocusRetry $Game $Handle -StartupDialog $startupDialog }
@@ -840,6 +861,7 @@ function Watch-PubgLaunchWindow {
     Stop-PubgLaunchFocusTimer
     Stop-PubgLaunchWindowWatch
     $state.LaunchWindowGame = $null
+    $state.LaunchDialogMinimized = $false
     $state.LaunchWindowHookActive = $false
     $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
@@ -1606,7 +1628,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null
+    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchDialogMinimized = $false
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
