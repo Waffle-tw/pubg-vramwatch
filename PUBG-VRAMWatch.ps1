@@ -690,6 +690,7 @@ function Start-PubgLaunchFocusRetry {
     $state.LaunchFocusRetry = @{
         Game = $Game; Handle = $Handle; Method = 'SetForegroundWindow'
         StartupDialog = $StartupDialog; DialogDeadline = $clock.ElapsedMilliseconds + 30000
+        DialogGoneAt = $null; DialogInputSeen = $false
         Foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
         InputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
     }
@@ -708,22 +709,40 @@ function Start-PubgLaunchFocusRetry {
             if ($retry.StartupDialog -ne [IntPtr]::Zero) {
                 $front = [VRAMWatch.WindowFocus]::GetForegroundWindow()
                 $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
-                if ($front -eq $retry.Handle -or
-                    ($retry.InputTick -ge 0 -and $inputTick -ge 0 -and $inputTick -ne $retry.InputTick)) {
-                    Write-PubgLaunchTrace "結束小框等待，PUBG 已在前景=$($front -eq $retry.Handle)"
+                if ($front -eq $retry.Handle) {
+                    Write-PubgLaunchTrace 'PUBG 主視窗已在前景，結束小框追蹤。'
                     Stop-PubgLaunchFocusTimer
                     Stop-PubgLaunchWindowWatch
                     return
                 }
-                if ($front -eq $retry.StartupDialog -and [VRAMWatch.WindowFocus]::IsWindowVisible($front)) {
-                    if ($clock.ElapsedMilliseconds -ge $retry.DialogDeadline) {
-                        Write-PubgLaunchTrace "啟動小框仍在前景，等待期結束 | $((Get-PubgFocusDebugState $retry).Text)" -Level warn
-                        Stop-PubgLaunchFocusTimer
-                    }
+                if (-not $retry.DialogInputSeen -and $retry.InputTick -ge 0 -and
+                    $inputTick -ge 0 -and $inputTick -ne $retry.InputTick) {
+                    $retry.DialogInputSeen = $true
+                    Write-PubgLaunchTrace '等待小框期間偵測到桌面輸入，繼續記錄視窗狀態。'
+                }
+                $now = $clock.ElapsedMilliseconds
+                if ($now -ge $retry.DialogDeadline) {
+                    Write-PubgLaunchTrace "等待小框退場逾時 | $((Get-PubgFocusDebugState $retry).Text)" -Level warn
+                    Stop-PubgLaunchFocusTimer
+                    return
+                }
+                if ([VRAMWatch.WindowFocus]::IsWindowVisible($retry.StartupDialog)) {
+                    $retry.DialogGoneAt = $null
+                    return
+                }
+                if ($null -eq $retry.DialogGoneAt) {
+                    $retry.DialogGoneAt = $now
+                    return
+                }
+                if ($now - $retry.DialogGoneAt -lt 400) { return }
+                if ($retry.DialogInputSeen) {
+                    Write-PubgLaunchTrace '確認小框已不可見。桌面已有操作，後續只記錄前景變化。'
+                    Stop-PubgLaunchFocusTimer
+                    if ($Observe) { Start-PubgFocusDebug $retry.Game $retry.Handle }
                     return
                 }
 
-                Write-PubgLaunchTrace '啟動小框已離開前景，嘗試切換到 PUBG 主視窗。'
+                Write-PubgLaunchTrace '確認啟動小框已不可見，嘗試切換到 PUBG 主視窗。'
                 $retry.StartupDialog = [IntPtr]::Zero
                 $retry.Foreground = $front
                 $retry.Method = 'SetForegroundWindowAfterDialog'
@@ -825,6 +844,7 @@ function Watch-PubgLaunchWindow {
     $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
+    $state.LaunchStartupDialogs = [Collections.Generic.HashSet[IntPtr]]::new()
     Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
         Initialize-PubgWindowEvents
@@ -834,7 +854,13 @@ function Watch-PubgLaunchWindow {
         [VRAMWatch.WindowFocus]::Watch([Action[IntPtr]]{
             param([IntPtr]$Handle)
             try {
-                if ($state.LaunchVisibleWindows.Contains($Handle)) { return }
+                if ($state.LaunchVisibleWindows.Contains($Handle) -or $state.LaunchStartupDialogs.Contains($Handle)) { return }
+                if ($Observe -and (Test-PubgStartupDialog $Handle)) {
+                    [void]$state.LaunchStartupDialogs.Add($Handle)
+                    $front = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
+                    Write-PubgLaunchTrace "收到 PUBG 啟動小框顯示通知，HWND=$Handle，已在前景=$front"
+                    return
+                }
                 $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($Handle)
                 if ($ownerId -eq 0) { return }
                 $game = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
@@ -1580,7 +1606,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null
+    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
