@@ -536,6 +536,21 @@ public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
 public static extern bool SetForegroundWindow(System.IntPtr hwnd);
 
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+private static extern bool BringWindowToTop(System.IntPtr hwnd);
+
+public static int ActivateFromTop(System.IntPtr hwnd) {
+    return BringWindowToTop(hwnd) ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+}
+
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+private static extern int GetClassName(System.IntPtr hwnd, System.Text.StringBuilder name, int capacity);
+
+public static string ReadWindowClass(System.IntPtr hwnd) {
+    var name = new System.Text.StringBuilder(256);
+    return GetClassName(hwnd, name, name.Capacity) > 0 ? name.ToString() : "-";
+}
+
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
 private static extern bool SetWindowPos(System.IntPtr hwnd, System.IntPtr insertAfter,
     int x, int y, int width, int height, uint flags);
 
@@ -617,9 +632,14 @@ function Get-PubgFocusDebugState {
     $foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
     $visible = [VRAMWatch.WindowFocus]::IsWindowVisible($Watch.Handle)
     $minimized = [VRAMWatch.WindowFocus]::IsIconic($Watch.Handle)
+    $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($foreground)
+    $owner = if ($ownerId) { Get-Process -Id $ownerId -ErrorAction SilentlyContinue }
+    $ownerName = if ($owner) { $owner.ProcessName } else { '-' }
+    $foregroundClass = [VRAMWatch.WindowFocus]::ReadWindowClass($foreground)
+    $targetClass = [VRAMWatch.WindowFocus]::ReadWindowClass($Watch.Handle)
     [pscustomobject]@{
         Foreground = $foreground; Main = $main
-        Text = "目標=$($Watch.Handle)，主視窗=$main，前景=$foreground，可見=$visible，最小化=$minimized"
+        Text = "目標=$($Watch.Handle) [$targetClass]，主視窗=$main，可見=$visible，最小化=$minimized，前景=$foreground [$ownerName PID=$ownerId $foregroundClass]"
     }
 }
 
@@ -670,36 +690,51 @@ function Start-PubgFocusDebug {
 function Start-PubgLaunchFocusRetry {
     param($Game, [IntPtr]$Handle)
     $state.LaunchFocusRetry = @{
-        Game = $Game; Handle = $Handle
+        Game = $Game; Handle = $Handle; Method = 'SetForegroundWindow'
         Foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
+        InputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
     }
     $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
     $state.LaunchFocusTimer.Interval = 500
     $state.LaunchFocusTimer.add_Tick({
         $retry = $state.LaunchFocusRetry
-        Stop-PubgLaunchFocusTimer
         try {
-            if (-not $retry -or $retry.Game.HasExited) { return }
-            $foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
-            if ($foreground -eq $retry.Handle) { Stop-PubgLaunchWindowWatch; return }
-            if ($foreground -eq $retry.Foreground -and
-                [VRAMWatch.WindowFocus]::GetWindowProcessId($retry.Handle) -eq $retry.Game.Id -and
-                [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Handle)) {
-                Request-PubgForeground $retry.Handle
-                $focused = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $retry.Handle
-                Write-PubgLaunchTrace "前景切換已補試一次，已在前景=$focused"
-                if ($focused) { Stop-PubgLaunchWindowWatch; return }
-                if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $foreground -and
-                    [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Handle) -and
-                    -not [VRAMWatch.WindowFocus]::IsIconic($retry.Handle)) {
-                    $raiseError = [VRAMWatch.WindowFocus]::RaiseWithoutActivation($retry.Handle)
-                    if ($raiseError -eq 0) { Write-PubgLaunchTrace '已送出視窗提到上層的請求，保留目前焦點。' }
-                    else { Write-PubgLaunchTrace "視窗提到上層失敗，Windows 錯誤碼=$raiseError" }
-                }
+            if (-not $retry -or $retry.Game.HasExited -or
+                [VRAMWatch.WindowFocus]::GetWindowProcessId($retry.Handle) -ne $retry.Game.Id -or
+                -not [VRAMWatch.WindowFocus]::IsWindowVisible($retry.Handle) -or
+                [VRAMWatch.WindowFocus]::IsIconic($retry.Handle)) {
+                Stop-PubgLaunchFocusTimer
+                return
             }
+            $snapshot = Get-PubgFocusDebugState $retry
+            $focused = $snapshot.Foreground -eq $retry.Handle
+            Write-PubgLaunchTrace "$($retry.Method) 後 已在前景=$focused | $($snapshot.Text)"
+            if ($focused) {
+                Stop-PubgLaunchFocusTimer
+                Stop-PubgLaunchWindowWatch
+                return
+            }
+
+            $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
+            if ($snapshot.Foreground -ne $retry.Foreground -or
+                ($inputTick -ge 0 -and $retry.InputTick -ge 0 -and $inputTick -ne $retry.InputTick)) {
+                Write-PubgLaunchTrace '偵測到前景變更或桌面輸入，停止自動切換此視窗。'
+            } elseif ($retry.Method -eq 'SetForegroundWindow') {
+                $retry.Method = 'BringWindowToTop'
+                $result = [VRAMWatch.WindowFocus]::ActivateFromTop($retry.Handle)
+                Write-PubgLaunchTrace "BringWindowToTop 請求結果（0=成功）=$result"
+                return
+            } elseif ($retry.Method -eq 'BringWindowToTop') {
+                $retry.Method = 'SetWindowPos'
+                $result = [VRAMWatch.WindowFocus]::RaiseWithoutActivation($retry.Handle)
+                Write-PubgLaunchTrace "SetWindowPos 提到上層並保留焦點，請求結果（0=已送出）=$result"
+                return
+            }
+            Stop-PubgLaunchFocusTimer
             if ($Observe -or $state.FullDiagnostics) { Start-PubgFocusDebug $retry.Game $retry.Handle }
         } catch {
-            Write-PubgLaunchTrace ('前景補試未完成。' + $_.Exception.Message)
+            Stop-PubgLaunchFocusTimer
+            Write-PubgLaunchTrace ('前景測試未完成。' + $_.Exception.Message)
         }
     })
     $state.LaunchFocusTimer.Start()
