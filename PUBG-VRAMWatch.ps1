@@ -1234,8 +1234,13 @@ function Invoke-InGame {
             Capacity = $memory.Capacity; SharedCapacity = $memory.SharedCapacity
         })
         if ($round.Samples.Count -ge 3) {
-            $recent = @($round.Samples | Select-Object -Last 3)
-            $state.RestartReferenceGiB = ($recent | Measure-Object -Property DedicatedUsage -Average).Average / 1GB
+            if ($round.Samples.Count -eq 3) {
+                $round.BaselineBytes = ($round.Samples | Measure-Object -Property DedicatedUsage -Average).Average
+                $state.RestartReferenceGiB = $round.BaselineBytes / 1GB
+            } elseif ($memory.DedicatedUsage -ge ($round.BaselineBytes + 128MB)) {
+                $state.RestartReferenceGiB = [Math]::Max(
+                    [double]$state.RestartReferenceGiB, [double]($memory.DedicatedUsage / 1GB))
+            }
             $state.RestartReferenceReady = Test-StableVramRestart $round.Samples $null
         }
     }
