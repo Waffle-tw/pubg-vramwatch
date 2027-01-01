@@ -1,5 +1,5 @@
 @echo off
-rem Open the portable monitor with diagnostics and the trend window.
+rem Open the portable monitor with console diagnostics.
 setlocal
 set "PUBG_VRAMWATCH_SCRIPT=%~dp0PUBG-VRAMWatch.ps1"
 if not exist "%PUBG_VRAMWATCH_SCRIPT%" (
