@@ -974,14 +974,16 @@ function Write-PubgStartupWindowSnapshot {
         $steamWindow = $processName -in @('steam', 'steamwebhelper')
         if ($steamWindow -and -not [VRAMWatch.WindowFocus]::HasPubgWindowTitle($handle)) { continue }
 
+        $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($handle)
+        if (-not $size -or $size[0] -le 0 -or $size[1] -le 0) { continue }
+
         $count++
         $visible = [VRAMWatch.WindowFocus]::IsWindowVisible($handle)
         $minimized = [VRAMWatch.WindowFocus]::IsIconic($handle)
         $class = [VRAMWatch.WindowFocus]::ReadWindowClass($handle)
         $ownerWindow = [VRAMWatch.WindowFocus]::GetWindow($handle, 4) # GW_OWNER
         $isForeground = $foreground -eq $handle
-        $size = [VRAMWatch.WindowFocus]::GetWindowDimensions($handle)
-        $dimensions = if ($size) { "$($size[0])×$($size[1])" } else { '未知' }
+        $dimensions = "$($size[0])×$($size[1])"
         $identity = "$ownerId/$handle"
         $details = "程序=$processName，PID=$ownerId，HWND=$handle，類別=$class，擁有者=$ownerWindow，尺寸=$dimensions，可見=$visible，最小化=$minimized，在前景=$isForeground"
         $changed = $state.LaunchSnapshotWindows[$identity] -ne $details
@@ -993,7 +995,7 @@ function Write-PubgStartupWindowSnapshot {
         $startupWindow = ($processName -eq 'TslGame_BE' -and $class -eq '#32770') -or
             ($processName -eq 'TslGame' -and $class -eq 'SplashScreenClass')
         if ($Observe -and $Enforce -and -not $state.InspectAllWindows -and $startupWindow -and
-            $size -and $size[0] -gt 0 -and $size[1] -gt 0 -and $handle -ne $MainHandle -and
+            $handle -ne $MainHandle -and
             [VRAMWatch.WindowFocus]::GetWindowProcessId($handle) -eq $ownerId) {
             if ($changed -and ($visible -or $minimized)) {
                 $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($handle, 0) # SW_HIDE
@@ -1011,13 +1013,13 @@ function Write-PubgStartupWindowSnapshot {
         }
 
         if ($Show -and $processName -eq 'TslGame' -and
-            (-not $visible -or $minimized) -and $size -and $size[0] -gt 0 -and $size[1] -gt 0 -and
+            (-not $visible -or $minimized) -and
             [VRAMWatch.WindowFocus]::GetWindowProcessId($handle) -eq $ownerId) {
             $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($handle, 4) # SW_SHOWNOACTIVATE
             Write-PubgLaunchTrace "送出顯示測試，HWND=$handle，請求回傳=$sent"
         }
     }
-    if ($Refresh) { Write-PubgLaunchTrace "視窗盤點完成，共 $count 個頂層視窗。" }
+    if ($Refresh) { Write-PubgLaunchTrace "視窗盤點完成，共 $count 個有尺寸的頂層視窗。" }
 }
 
 function Test-PubgStartupWindowClose {
