@@ -673,7 +673,9 @@ function Start-PubgFocusDebug {
         Game = $Game; Handle = $Handle; Started = $clock.ElapsedMilliseconds
         LastInput = [VRAMWatch.WindowFocus]::ReadLastInputTick(); InputLogged = $false
     }
-    $watch.Last = (Get-PubgFocusDebugState $watch).Text
+    $initial = Get-PubgFocusDebugState $watch
+    $watch.Last = $initial.Text
+    $watch.FirstForegroundSeconds = if ($initial.Foreground -eq $Handle) { 0.0 } else { $null }
     $state.LaunchFocusDebug = $watch
     Write-PubgLaunchTrace "前景診斷開始（60 秒）：$($watch.Last)"
     $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
@@ -696,10 +698,16 @@ function Start-PubgFocusDebug {
                 $watch.Last = $snapshot.Text
                 Write-PubgLaunchTrace ('前景診斷 +{0:0.0} 秒：{1}' -f $elapsed, $snapshot.Text)
             }
+            $focused = $snapshot.Foreground -eq $watch.Handle
+            if ($focused -and $null -eq $watch.FirstForegroundSeconds) {
+                $watch.FirstForegroundSeconds = $elapsed
+                Write-PubgLaunchTrace ('PUBG 首次取得前景：+{0:0.0} 秒' -f $elapsed)
+            }
             if ($elapsed -ge 60) {
-                $focused = $snapshot.Foreground -eq $watch.Handle
-                $level = if ($focused) { 'info' } else { 'warn' }
-                Write-PubgLaunchTrace "前景診斷結束：PUBG 已在前景=$focused | $($snapshot.Text)" -Level $level
+                $wasFocused = $null -ne $watch.FirstForegroundSeconds
+                $first = if ($wasFocused) { '，首次=+{0:0.0} 秒' -f $watch.FirstForegroundSeconds } else { '' }
+                $level = if ($wasFocused) { 'info' } else { 'warn' }
+                Write-PubgLaunchTrace "前景診斷結束：PUBG 曾在前景=$wasFocused$first，結束時在前景=$focused | $($snapshot.Text)" -Level $level
                 Stop-PubgLaunchFocusTimer
                 return
             }
