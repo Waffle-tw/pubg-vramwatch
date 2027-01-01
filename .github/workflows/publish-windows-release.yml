@@ -39,14 +39,15 @@ jobs:
           $files = @('PUBG-VRAMWatch.exe', 'Observe.cmd')
           $zip = Join-Path $env:RUNNER_TEMP "PUBG-VRAMWatch-$version-windows-x64.zip"
           Compress-Archive -LiteralPath $files -DestinationPath $zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead($zip)
           try {
               if (@(Compare-Object $files @($archive.Entries.Name)).Count) {
                   throw 'Unexpected files in the release ZIP.'
               }
           } finally { $archive.Dispose() }
-          "VRAMWATCH_RELEASE_ZIP=$zip" >> $env:GITHUB_ENV
-          "VRAMWATCH_RELEASE_TAG=v$version" >> $env:GITHUB_ENV
+          "VRAMWATCH_RELEASE_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VRAMWATCH_RELEASE_TAG=v$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Publish the GitHub Release
         shell: powershell
