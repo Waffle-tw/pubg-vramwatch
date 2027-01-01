@@ -2031,10 +2031,7 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
     }
     if ($LaunchWithSteam -and -not (Get-Game)) {
         $steam = Get-SteamPubgState
-        if (($Portable -or $Observe) -and -not (Test-SteamClientRunning)) {
-            Write-PubgLaunchTrace 'Steam 尚未執行。請先開啟 Steam，或手動啟動 PUBG 讓觀察版接手。'
-            Set-Status 'PUBG | 等待手動啟動遊戲'
-        } elseif (-not (Test-SteamClientRunning)) {
+        if (-not (Test-SteamClientRunning)) {
             Write-PubgLaunchTrace 'Steam 尚未執行，將以靜默模式啟動 Steam 並開啟 PUBG。'
             try { Start-PubgThroughSteam -StartClient }
             catch { Set-Status ('PUBG | 無法啟動 Steam：' + $_.Exception.Message) }
