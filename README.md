@@ -17,7 +17,7 @@
 
 ## 原始碼與更新
 
-日常修改集中到 `main`。發行時，先讓 EXE 版本和 `.github/release-version.txt` 一致，再由 GitHub Actions 建置並發佈固定版本。更新時先從系統匣退出助手，再替換 EXE。要清掉早期安裝版留在 AppData 的檔案或舊捷徑，可以從原始碼使用 `Uninstall.cmd`。
+日常修改集中到 `main`。發行時，先讓 EXE 版本和 `.github/release-version.txt` 一致，再由 GitHub Actions 建置並發佈固定版本。更新時先從系統匣退出助手，再替換 EXE。要清掉早期安裝版留在 AppData 的檔案或舊捷徑，可用 [舊版移除工具](tools/Uninstall-Legacy.cmd)。
 
 要修改或建置，請用 **Code → Download ZIP** 取得原始碼，在 Windows PowerShell 5.1 執行 `.\Build-Exe.ps1`。`PUBG-VRAMWatch.ps1` 是日常版與觀察版共用的來源。
 
