@@ -509,18 +509,6 @@ public static int[] GetWindowDimensions(System.IntPtr hwnd) {
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern System.IntPtr GetForegroundWindow();
 
-[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-private struct LastInputInfo { public uint Size, Tick; }
-
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-private static extern bool GetLastInputInfo(ref LastInputInfo info);
-
-public static long ReadLastInputTick() {
-    var info = new LastInputInfo();
-    info.Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(LastInputInfo));
-    return GetLastInputInfo(ref info) ? (long)info.Tick : -1L;
-}
-
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool IsIconic(System.IntPtr hwnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -590,104 +578,6 @@ public static bool HasPubgWindowTitle(System.IntPtr hwnd) {
     return title.ToString().IndexOf("PUBG", System.StringComparison.OrdinalIgnoreCase) >= 0;
 }
 
-private delegate System.IntPtr InputHook(int code, System.IntPtr message, System.IntPtr data);
-private static InputHook keyboardCallback, mouseCallback;
-private static WindowEvent foregroundCallback;
-private static System.IntPtr keyboardHook, mouseHook, foregroundHook;
-private static readonly object traceLock = new object();
-private static readonly System.Collections.Generic.List<string> traceEvents =
-    new System.Collections.Generic.List<string>();
-private static readonly System.Diagnostics.Stopwatch traceClock = new System.Diagnostics.Stopwatch();
-private static readonly long[] lastMouseMove = new long[2];
-private static int droppedTraceEvents;
-
-[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
-private static extern System.IntPtr SetWindowsHookEx(int kind, InputHook callback, System.IntPtr module, uint thread);
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-private static extern bool UnhookWindowsHookEx(System.IntPtr hook);
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-private static extern System.IntPtr CallNextHookEx(System.IntPtr hook, int code, System.IntPtr message, System.IntPtr data);
-[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-private static extern System.IntPtr GetModuleHandle(string module);
-
-private static void AddTraceEvent(string detail) {
-    lock (traceLock) {
-        if (traceEvents.Count >= 128) { droppedTraceEvents++; return; }
-        traceEvents.Add(System.String.Format(System.Globalization.CultureInfo.InvariantCulture,
-            "+{0:F3}s {1}", traceClock.Elapsed.TotalSeconds, detail));
-    }
-}
-
-public static int StartInputTrace() {
-    StopInputTrace();
-    if (keyboardHook != System.IntPtr.Zero || mouseHook != System.IntPtr.Zero || foregroundHook != System.IntPtr.Zero)
-        throw new System.InvalidOperationException("Unable to detach the previous input diagnostic hooks.");
-    lock (traceLock) {
-        traceEvents.Clear();
-        droppedTraceEvents = 0;
-        lastMouseMove[0] = lastMouseMove[1] = -250;
-        traceClock.Restart();
-    }
-    keyboardCallback = (code, message, data) => {
-        if (code == 0) {
-            int kind = message.ToInt32();
-            int flags = System.Runtime.InteropServices.Marshal.ReadInt32(data, 8);
-            AddTraceEvent("keyboard " + ((kind == 0x100 || kind == 0x104) ? "down" : "up") +
-                " injected=" + ((flags & 0x10) != 0));
-        }
-        return CallNextHookEx(System.IntPtr.Zero, code, message, data);
-    };
-    mouseCallback = (code, message, data) => {
-        if (code == 0) {
-            int kind = message.ToInt32();
-            int flags = System.Runtime.InteropServices.Marshal.ReadInt32(data, 12);
-            bool injected = (flags & 1) != 0;
-            if (kind == 0x200) {
-                int index = injected ? 1 : 0;
-                long now = traceClock.ElapsedMilliseconds;
-                if (now - lastMouseMove[index] >= 250) {
-                    lastMouseMove[index] = now;
-                    AddTraceEvent("mouse move injected=" + injected);
-                }
-            } else {
-                string action = (kind == 0x20A || kind == 0x20E) ? "wheel" : "button";
-                AddTraceEvent("mouse " + action + " injected=" + injected);
-            }
-        }
-        return CallNextHookEx(System.IntPtr.Zero, code, message, data);
-    };
-    foregroundCallback = (hook, eventId, hwnd, objectId, childId, threadId, eventTime) =>
-        AddTraceEvent("foreground HWND=" + hwnd + " PID=" + GetWindowProcessId(hwnd));
-    System.IntPtr module = GetModuleHandle(null);
-    keyboardHook = SetWindowsHookEx(13, keyboardCallback, module, 0);
-    mouseHook = SetWindowsHookEx(14, mouseCallback, module, 0);
-    foregroundHook = SetWinEventHook(3, 3, System.IntPtr.Zero, foregroundCallback, 0, 0, 0);
-    return (keyboardHook != System.IntPtr.Zero ? 1 : 0) |
-        (mouseHook != System.IntPtr.Zero ? 2 : 0) | (foregroundHook != System.IntPtr.Zero ? 4 : 0);
-}
-
-public static string[] ReadInputTrace() {
-    lock (traceLock) {
-        if (droppedTraceEvents != 0) traceEvents.Add("dropped events=" + droppedTraceEvents);
-        string[] result = traceEvents.ToArray();
-        traceEvents.Clear();
-        droppedTraceEvents = 0;
-        return result;
-    }
-}
-
-public static void StopInputTrace() {
-    if (keyboardHook != System.IntPtr.Zero && UnhookWindowsHookEx(keyboardHook))
-        keyboardHook = System.IntPtr.Zero;
-    if (mouseHook != System.IntPtr.Zero && UnhookWindowsHookEx(mouseHook))
-        mouseHook = System.IntPtr.Zero;
-    if (foregroundHook != System.IntPtr.Zero && UnhookWinEvent(foregroundHook))
-        foregroundHook = System.IntPtr.Zero;
-    if (keyboardHook == System.IntPtr.Zero) keyboardCallback = null;
-    if (mouseHook == System.IntPtr.Zero) mouseCallback = null;
-    if (foregroundHook == System.IntPtr.Zero) foregroundCallback = null;
-}
-
 public static void Watch(System.Action<System.IntPtr> onVisibleWindow) {
     if (showHook != System.IntPtr.Zero) return;
     const uint EVENT_OBJECT_SHOW = 0x8002;
@@ -742,9 +632,6 @@ function Request-PubgForeground {
 }
 
 function Stop-PubgLaunchFocusTimer {
-    if ($state.LaunchFocusDebug -and ('VRAMWatch.WindowFocus' -as [type])) {
-        [VRAMWatch.WindowFocus]::StopInputTrace()
-    }
     if ($state.LaunchFocusTimer) {
         $state.LaunchFocusTimer.Stop()
         $state.LaunchFocusTimer.Dispose()
@@ -777,7 +664,6 @@ function Start-PubgFocusDebug {
     param($Game, [IntPtr]$Handle)
     $watch = @{
         Game = $Game; Handle = $Handle; Started = $clock.ElapsedMilliseconds
-        LastInput = [VRAMWatch.WindowFocus]::ReadLastInputTick(); InputLogged = $false
         NextAttempt = 0L; Attempts = 0; LastMethod = $null; LastAttemptAt = $null
         Methods = @('SetForegroundWindow', 'BringWindowToTop', 'SetWindowPos+Activate', 'SetWindowPos+NoActivate')
     }
@@ -786,11 +672,6 @@ function Start-PubgFocusDebug {
     $watch.FirstForegroundSeconds = if ($initial.Foreground -eq $Handle) { 0.0 } else { $null }
     $state.LaunchFocusDebug = $watch
     Write-PubgLaunchTrace "前景診斷開始（60 秒）：$($watch.Last)"
-    if ($Observe) {
-        $trace = [VRAMWatch.WindowFocus]::StartInputTrace()
-        $level = if ($trace -eq 7) { 'info' } else { 'warn' }
-        Write-PubgLaunchTrace "事件診斷已註冊，鍵盤=$([bool]($trace -band 1))，滑鼠=$([bool]($trace -band 2))，前景=$([bool]($trace -band 4))" -Level $level
-    }
     $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
     $state.LaunchFocusTimer.Interval = 500
     $state.LaunchFocusTimer.add_Tick({
@@ -801,14 +682,6 @@ function Start-PubgFocusDebug {
                 return
             }
             $elapsed = ($clock.ElapsedMilliseconds - $watch.Started) / 1000
-            foreach ($eventLine in [VRAMWatch.WindowFocus]::ReadInputTrace()) {
-                Write-PubgLaunchTrace "事件時間線：$eventLine"
-            }
-            $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
-            if (-not $watch.InputLogged -and $watch.LastInput -ge 0 -and $inputTick -ge 0 -and $inputTick -ne $watch.LastInput) {
-                $watch.InputLogged = $true
-                Write-PubgLaunchTrace ('前景診斷 +{0:0.0} 秒：Windows 最近輸入時間戳變動，tick={1} → {2}' -f $elapsed, $watch.LastInput, $inputTick)
-            }
             $snapshot = Get-PubgFocusDebugState $watch
             if ($snapshot.Text -ne $watch.Last) {
                 $watch.Last = $snapshot.Text
@@ -830,7 +703,6 @@ function Start-PubgFocusDebug {
                 Stop-PubgLaunchFocusTimer
                 return
             }
-            Write-PubgStartupWindowSnapshot
             $now = $clock.ElapsedMilliseconds
             if (-not $state.InspectAllWindows -and $null -eq $watch.FirstForegroundSeconds -and
                 $watch.Attempts -lt $watch.Methods.Count -and $now -ge $watch.NextAttempt -and
@@ -879,13 +751,10 @@ function Test-PubgStartupDialog {
 }
 
 function Start-PubgLaunchFocusRetry {
-    param($Game, [IntPtr]$Handle, [IntPtr]$StartupDialog = [IntPtr]::Zero)
+    param($Game, [IntPtr]$Handle)
     $state.LaunchFocusRetry = @{
         Game = $Game; Handle = $Handle; Method = 'SetForegroundWindow'
-        StartupDialog = $StartupDialog; DialogDeadline = $clock.ElapsedMilliseconds + 30000
-        DialogGoneAt = $null; DialogInputSeen = $false
         Foreground = [VRAMWatch.WindowFocus]::GetForegroundWindow()
-        InputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
     }
     $state.LaunchFocusTimer = [Windows.Forms.Timer]::new()
     $state.LaunchFocusTimer.Interval = 500
@@ -899,66 +768,9 @@ function Start-PubgLaunchFocusRetry {
                 Stop-PubgLaunchFocusTimer
                 return
             }
-            if ($retry.StartupDialog -ne [IntPtr]::Zero) {
-                $front = [VRAMWatch.WindowFocus]::GetForegroundWindow()
-                $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
-                $dialogVisible = [VRAMWatch.WindowFocus]::IsWindowVisible($retry.StartupDialog)
-                if ($null -eq $retry.LastDialogVisible -or $retry.LastDialogVisible -ne $dialogVisible) {
-                    $retry.LastDialogVisible = $dialogVisible
-                    Write-PubgLaunchTrace "啟動小框狀態，HWND=$($retry.StartupDialog)，可見=$dialogVisible，在前景=$($front -eq $retry.StartupDialog)"
-                }
-                if ($front -eq $retry.Handle) {
-                    Write-PubgLaunchTrace "PUBG 主視窗已在前景，小框可見=$dialogVisible。"
-                    Stop-PubgLaunchFocusTimer
-                    Stop-PubgLaunchWindowWatch
-                    if ($Observe) { Start-PubgFocusDebug $retry.Game $retry.Handle }
-                    return
-                }
-                if (-not $retry.DialogInputSeen -and $retry.InputTick -ge 0 -and
-                    $inputTick -ge 0 -and $inputTick -ne $retry.InputTick) {
-                    $retry.DialogInputSeen = $true
-                    Write-PubgLaunchTrace "等待小框期間 Windows 最近輸入時間戳變動，tick=$($retry.InputTick) → $inputTick；繼續記錄視窗狀態。"
-                }
-                $now = $clock.ElapsedMilliseconds
-                if ($now -ge $retry.DialogDeadline) {
-                    Write-PubgLaunchTrace "等待小框退場逾時 | $((Get-PubgFocusDebugState $retry).Text)" -Level warn
-                    Stop-PubgLaunchFocusTimer
-                    return
-                }
-                if ($dialogVisible) {
-                    $retry.DialogGoneAt = $null
-                    return
-                }
-                if ($null -eq $retry.DialogGoneAt) {
-                    $retry.DialogGoneAt = $now
-                    return
-                }
-                if ($now - $retry.DialogGoneAt -lt 400) { return }
-                if ($retry.DialogInputSeen) {
-                    Write-PubgLaunchTrace '確認小框已不可見。Windows 最近輸入時間戳已變動，後續只記錄前景變化。'
-                    Stop-PubgLaunchFocusTimer
-                    if ($Observe) { Start-PubgFocusDebug $retry.Game $retry.Handle }
-                    return
-                }
-
-                Write-PubgLaunchTrace '確認啟動小框已不可見，嘗試切換到 PUBG 主視窗。'
-                $retry.PreviousDialog = $retry.StartupDialog
-                $retry.StartupDialog = [IntPtr]::Zero
-                $retry.Foreground = $front
-                $retry.Method = 'SetForegroundWindowAfterDialog'
-                Request-PubgForeground $retry.Handle
-                Write-PubgLaunchTrace "小框退場後切換請求回傳=$($state.LaunchFocusRequested)"
-                return
-            }
             $snapshot = Get-PubgFocusDebugState $retry
             $focused = $snapshot.Foreground -eq $retry.Handle
             Write-PubgLaunchTrace "$($retry.Method) 後 已在前景=$focused | $($snapshot.Text)"
-            if ($retry.PreviousDialog) {
-                $dialogVisible = [VRAMWatch.WindowFocus]::IsWindowVisible($retry.PreviousDialog)
-                $dialogForeground = $snapshot.Foreground -eq $retry.PreviousDialog
-                $level = if ($dialogForeground -or $dialogVisible) { 'warn' } else { 'info' }
-                Write-PubgLaunchTrace "切換後小框狀態，可見=$dialogVisible，在前景=$dialogForeground" -Level $level
-            }
             if ($focused) {
                 Stop-PubgLaunchFocusTimer
                 Stop-PubgLaunchWindowWatch
@@ -966,10 +778,8 @@ function Start-PubgLaunchFocusRetry {
                 return
             }
 
-            $inputTick = [VRAMWatch.WindowFocus]::ReadLastInputTick()
-            if ($snapshot.Foreground -ne $retry.Foreground -or
-                ($inputTick -ge 0 -and $retry.InputTick -ge 0 -and $inputTick -ne $retry.InputTick)) {
-                Write-PubgLaunchTrace '前景或 Windows 最近輸入時間戳已變動，停止自動切換此視窗。'
+            if ($snapshot.Foreground -ne $retry.Foreground) {
+                Write-PubgLaunchTrace '前景已切換到另一個視窗，停止自動切換。'
             } elseif ($retry.Method -eq 'SetForegroundWindow') {
                 $retry.Method = 'BringWindowToTop'
                 $result = [VRAMWatch.WindowFocus]::ActivateFromTop($retry.Handle)
@@ -1005,7 +815,7 @@ function Confirm-PubgLaunchWindow {
         }
         return
     }
-    if ($Observe -and [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -ne 'UnrealWindow') { return }
+    if ([VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -ne 'UnrealWindow') { return }
     if (-not $state.LaunchVisibleWindows.Add($Handle)) { return }
     if (-not $state.LaunchWindowGame) { $state.LaunchWindowTimer.Start() }
     $state.LaunchWindowGame = $Game
@@ -1017,13 +827,7 @@ function Confirm-PubgLaunchWindow {
         Start-PubgFocusDebug $Game $Handle
         return
     }
-    $startupDialog = [VRAMWatch.WindowFocus]::GetForegroundWindow()
-    if (Test-PubgStartupDialog $startupDialog) {
-        Write-PubgLaunchTrace "偵測到啟動小框佔用前景，HWND=$startupDialog，等待退場或確認已不可見。"
-    } else {
-        $startupDialog = [IntPtr]::Zero
-        Request-PubgForeground $Handle
-    }
+    Request-PubgForeground $Handle
     $focus = if ([VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle) { '已在前景' }
     elseif ($null -ne $state.LaunchFocusRequested) { "尚未確認在前景，切換請求回傳=$($state.LaunchFocusRequested)" }
     else { '尚未確認在前景' }
@@ -1033,7 +837,7 @@ function Confirm-PubgLaunchWindow {
         Stop-PubgLaunchWindowWatch
         if ($Observe) { Start-PubgFocusDebug $Game $Handle }
     } else {
-        try { Start-PubgLaunchFocusRetry $Game $Handle -StartupDialog $startupDialog }
+        try { Start-PubgLaunchFocusRetry $Game $Handle }
         catch {
             Stop-PubgLaunchFocusTimer
             Write-PubgLaunchTrace ('無法安排前景補試。' + $_.Exception.Message) -Level error
@@ -1051,7 +855,7 @@ function Stop-PubgLaunchWindowWatch {
 }
 
 function Write-PubgStartupWindowSnapshot {
-    param([switch]$Refresh, [switch]$Show, [switch]$Enforce)
+    param([switch]$Refresh, [switch]$Show)
     $processes = @{}
     foreach ($process in (Get-Process -Name 'TslGame*', 'PUBG*', 'BEService*', 'steam', 'steamwebhelper' -ErrorAction SilentlyContinue)) {
         if ($process.SessionId -eq $sessionId) { $processes[[uint32]$process.Id] = $process.ProcessName }
@@ -1082,17 +886,6 @@ function Write-PubgStartupWindowSnapshot {
         if ($Refresh -or $changed) {
             $state.LaunchSnapshotWindows[$identity] = $details
             Write-PubgLaunchTrace "啟動視窗快照，$details"
-        }
-
-        $startupWindow = ($processName -eq 'TslGame_BE' -and $class -eq '#32770') -or
-            ($processName -eq 'TslGame' -and $class -eq 'SplashScreenClass')
-        if ($Observe -and $Enforce -and -not $state.InspectAllWindows -and $startupWindow -and
-            [VRAMWatch.WindowFocus]::GetWindowProcessId($handle) -eq $ownerId) {
-            if ($changed -and ($visible -or $minimized -or $isForeground)) {
-                $sent = [VRAMWatch.WindowFocus]::ShowWindowAsync($handle, 0) # SW_HIDE
-                $level = if ($sent) { 'info' } else { 'warn' }
-                Write-PubgLaunchTrace "啟動小窗隱藏調整，程序=$processName，HWND=$handle，請求回傳=$sent" -Level $level
-            }
         }
 
         if ($Show -and $processName -eq 'TslGame' -and
@@ -1162,7 +955,6 @@ function Watch-PubgLaunchWindow {
     $state.LaunchFocusRequested = $null
     $state.LastSmallLaunchWindow = [IntPtr]::Zero
     $state.LaunchVisibleWindows = [Collections.Generic.HashSet[IntPtr]]::new()
-    $state.LaunchStartupDialogs = [Collections.Generic.HashSet[IntPtr]]::new()
     $state.LaunchSnapshotWindows = @{}
     Write-PubgLaunchTrace "開始等待 PUBG 視窗通知，等候上限 $TimeoutSeconds 秒。"
     try {
@@ -1173,13 +965,8 @@ function Watch-PubgLaunchWindow {
         [VRAMWatch.WindowFocus]::Watch([Action[IntPtr]]{
             param([IntPtr]$Handle)
             try {
-                if ($state.LaunchVisibleWindows.Contains($Handle) -or $state.LaunchStartupDialogs.Contains($Handle)) { return }
-                if ($Observe -and (Test-PubgStartupDialog $Handle)) {
-                    [void]$state.LaunchStartupDialogs.Add($Handle)
-                    $front = [VRAMWatch.WindowFocus]::GetForegroundWindow() -eq $Handle
-                    Write-PubgLaunchTrace "收到 PUBG 啟動小框顯示通知，HWND=$Handle，已在前景=$front"
-                    return
-                }
+                if ($state.LaunchVisibleWindows.Contains($Handle) -or
+                    [VRAMWatch.WindowFocus]::ReadWindowClass($Handle) -ne 'UnrealWindow') { return }
                 $ownerId = [VRAMWatch.WindowFocus]::GetWindowProcessId($Handle)
                 if ($ownerId -eq 0) { return }
                 $game = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
@@ -1614,9 +1401,6 @@ function Invoke-SteamLifecycle {
     if ($null -ne $state.LaunchUntil) {
         $launchSteam = Get-SteamPubgState
         $launchGame = $state.LaunchWindowGame
-        if ($Observe -and -not $launchGame -and $state.LaunchWindowHookActive) {
-            Write-PubgStartupWindowSnapshot -Enforce
-        }
         if ($launchGame -and $launchGame.HasExited) { $launchGame = $null }
         if ($launchSteam.Running -eq 1 -and $launchSteam.Updating -ne 1 -and $launchGame) {
             $state.LaunchUntil = $null
@@ -1928,7 +1712,7 @@ $state = @{
     SteamWaitUntil = $null; SteamReadyAt = $null; QuietUntil = 0; LaunchError = $false
     LaunchUntil = $null; LaunchTimeoutSeconds = 180; ClosingGame = $null; ForegroundWindow = $null
     LaunchWindowGame = $null; LaunchWindowHookActive = $false; LaunchWindowTimer = $null
-    LaunchVisibleWindows = $null; LaunchStartupDialogs = $null; LaunchSnapshotWindows = @{}; InspectAllWindows = $false
+    LaunchVisibleWindows = $null; LaunchSnapshotWindows = @{}; InspectAllWindows = $false
     LaunchFocusTimer = $null; LaunchFocusRetry = $null; LaunchFocusDebug = $null; LaunchCloseTest = $null
     ObservationWriter = $null; ObservationError = $null; ObservationBytes = 0L; ObservationLimitReached = $false
     DiagnosticOpen = $false; MatchPhaseKey = $null
