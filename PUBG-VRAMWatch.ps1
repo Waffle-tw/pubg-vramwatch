@@ -1218,7 +1218,7 @@ function Invoke-InGame {
         $state.LastMemorySample = $null
         $state.Round = @{
             Match = $match; Number = $state.MatchCount; Mode = $state.LogTail.ModeAlias
-            NextAt = $nowMs + 60000; Attempts = 0; Samples = [Collections.Generic.List[object]]::new()
+            NextAt = $nowMs + 60000; SupplementalAt = $nowMs + 300000; Attempts = 0; Samples = [Collections.Generic.List[object]]::new()
             SampleUsed = $null; Completed = $false
         }
     }
@@ -1248,6 +1248,9 @@ function Invoke-InGame {
     elseif ($round.Samples.Count -lt 3) { 15000 }
     else { Get-Random -Minimum 28000 -Maximum 33001 }
     $round.NextAt = [Math]::Max([long]$round.NextAt, [long]($nowMs + $delay))
+    if ($round.Samples.Count -eq 3) {
+        $round.NextAt = [Math]::Max([long]$round.NextAt, [long]$round.SupplementalAt)
+    }
 }
 
 function Test-StableVramRestart {

@@ -100,16 +100,16 @@ function Read-RoundMemory {
 Invoke-InGame $game $match 0
 Invoke-InGame $game $match 59999
 Assert-Equal $sampleCalls 0 'Wait 60 seconds before sampling'
-foreach ($tick in 60000, 75000, 90000, 117999) { Invoke-InGame $game $match $tick }
+foreach ($tick in 60000, 75000, 90000, 299999) { Invoke-InGame $game $match $tick }
 Assert-Equal $sampleCalls 3 'Collect baseline samples 15 seconds apart'
 foreach ($n in 1..2) {
     $next = $state.Round.NextAt
-    $last = if ($n -eq 1) { 90000 } else { $previous }
-    Assert-True ($next -ge ($last + 28000) -and $next -le ($last + 33000)) 'Use about 30 seconds for supplementary samples'
+    if ($n -eq 1) { Assert-Equal $next 300000 'Wait five minutes before the fourth read' }
+    else { Assert-True ($next -ge ($previous + 28000) -and $next -le ($previous + 33000)) 'Take the fifth reading about 30 seconds later' }
     Invoke-InGame $game $match $next
     $previous = $next
 }
-Invoke-InGame $game $match 300000
+Invoke-InGame $game $match 390000
 Assert-Equal $sampleCalls 5 'Stop after the fifth valid sample'
 Assert-Equal $chartPoints 1 'Finalize the chart only once'
 Assert-Equal $plotted.Count 5 'Keep the baseline and supplementary measurements'
