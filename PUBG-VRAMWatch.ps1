@@ -834,7 +834,21 @@ function Start-PubgThroughSteam {
     $state.ForegroundWindow = $null
     $state.LaunchUntil = $clock.Elapsed.TotalSeconds + $timeoutSeconds
     Watch-PubgLaunchWindow -TimeoutSeconds $timeoutSeconds
-    try { Start-Process 'steam://rungameid/578080' }
+    try {
+        if ($StartClient) {
+            $steamInstall = Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue
+            $steamExe = $steamInstall.SteamExe
+            if (-not $steamExe -and $steamInstall.SteamPath) {
+                $steamExe = Join-Path $steamInstall.SteamPath 'steam.exe'
+            }
+            if (-not $steamExe -or -not (Test-Path -LiteralPath $steamExe -PathType Leaf)) {
+                throw '找不到 Steam 用戶端，請確認 Steam 已安裝。'
+            }
+            Start-Process -FilePath $steamExe -ArgumentList '-silent', '-applaunch', '578080' -ErrorAction Stop
+        } else {
+            Start-Process 'steam://rungameid/578080' -ErrorAction Stop
+        }
+    }
     catch {
         $state.LaunchUntil = $null
         Stop-PubgLaunchWindowWatch
@@ -1969,10 +1983,10 @@ L1iMgnV13qTJQotkenNw4sQxp/2txZzepqiHdggLOYbholioUbzZBQoU6Fj8H45lnTp3G18WAAAAAElF
         try { Show-VramTrend }
         catch { Write-Diagnostic 'vram' 'trend_start_failed' @{ message = $_.Exception.Message } -Level error }
     }
-    if ($LaunchWithSteam -and -not (Get-Game)) {
+    if ($LaunchWithSteam -and -not $Portable -and -not $Observe -and -not (Get-Game)) {
         $steam = Get-SteamPubgState
         if (-not (Test-SteamClientRunning)) {
-            Write-PubgLaunchTrace 'Steam 尚未執行，透過 Steam 捷徑協定啟動 Steam 與 PUBG。'
+            Write-PubgLaunchTrace 'Steam 尚未執行，將以靜默模式啟動 Steam 並開啟 PUBG。'
             try { Start-PubgThroughSteam -StartClient }
             catch { Set-Status ('PUBG | 無法啟動 Steam：' + $_.Exception.Message) }
         } elseif ($steam.Running -eq 0 -and $steam.Updating -eq 0) {
