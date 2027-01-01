@@ -2,7 +2,7 @@
 setlocal
 set "VRAMWATCH_BUILD=%~dp0Build-Exe.ps1"
 if not exist "%VRAMWATCH_BUILD%" (
-    echo Extract the full VRAMWatch source ZIP before running Install.cmd.
+    echo Extract the full VRAMWatch ZIP before running Install.cmd.
     pause
     exit /b 1
 )
